@@ -531,6 +531,36 @@ int ext4_crtime_set(const char *path, uint32_t crtime);
  * @return  Standard error code.*/
 int ext4_crtime_get(const char *path, uint32_t *crtime);
 
+#define EXT4_META_UID_GID  (1u << 0)
+#define EXT4_META_MODE     (1u << 1)
+#define EXT4_META_ATIME    (1u << 2)
+#define EXT4_META_MTIME    (1u << 3)
+#define EXT4_META_CTIME    (1u << 4)
+#define EXT4_META_CRTIME   (1u << 5)
+
+struct ext4_inode_meta {
+	uint32_t mask;
+	uint32_t uid;
+	uint32_t gid;
+	uint32_t mode;
+	uint32_t atime;
+	uint32_t mtime;
+	uint32_t ctime;
+	uint32_t crtime;
+};
+
+/**@brief Atomically update multiple inode metadata fields in a single
+ *        transaction and optionally return the updated raw inode.
+ *
+ * @param path      Path to file/dir/link.
+ * @param meta      Bitmask and values to apply.
+ * @param out_ino   Optional output inode number.
+ * @param out_inode Optional output raw inode copy.
+ *
+ * @return Standard error code.*/
+int ext4_meta_set(const char *path, const struct ext4_inode_meta *meta,
+		  uint32_t *out_ino, struct ext4_inode *out_inode);
+
 /**@brief Create symbolic link.
  *
  * @param target Destination entry path.

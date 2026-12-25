@@ -101,7 +101,7 @@ struct ext4_buf {
 	RB_ENTRY(ext4_buf) lru_node;
 
 	/**@brief   Dirty list node*/
-	SLIST_ENTRY(ext4_buf) dirty_node;
+	TAILQ_ENTRY(ext4_buf) dirty_node;
 
 	/**@brief   Callback routine after a disk-write operation.
 	 * @param   bc block cache descriptor
@@ -147,8 +147,8 @@ struct ext4_bcache {
 	/**@brief   A tree holding unreferenced bufs*/
 	RB_HEAD(ext4_buf_lru, ext4_buf) lru_root;
 
-	/**@brief   A singly-linked list holding dirty buffers*/
-	SLIST_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;
+	/**@brief   A doubly-linked list holding dirty buffers*/
+	TAILQ_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;
 };
 
 /**@brief buffer state bits
@@ -198,7 +198,7 @@ static inline void ext4_bcache_clear_dirty(struct ext4_buf *buf) {
 static inline void
 ext4_bcache_insert_dirty_node(struct ext4_bcache *bc, struct ext4_buf *buf) {
 	if (!buf->on_dirty_list) {
-		SLIST_INSERT_HEAD(&bc->dirty_list, buf, dirty_node);
+		TAILQ_INSERT_HEAD(&bc->dirty_list, buf, dirty_node);
 		buf->on_dirty_list = true;
 	}
 }
@@ -209,7 +209,7 @@ ext4_bcache_insert_dirty_node(struct ext4_bcache *bc, struct ext4_buf *buf) {
 static inline void
 ext4_bcache_remove_dirty_node(struct ext4_bcache *bc, struct ext4_buf *buf) {
 	if (buf->on_dirty_list) {
-		SLIST_REMOVE(&bc->dirty_list, buf, ext4_buf, dirty_node);
+		TAILQ_REMOVE(&bc->dirty_list, buf, dirty_node);
 		buf->on_dirty_list = false;
 	}
 }

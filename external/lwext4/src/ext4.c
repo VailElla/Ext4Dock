@@ -2782,6 +2782,70 @@ int ext4_crtime_get(const char *path, uint32_t *crtime)
 	return r;
 }
 
+int ext4_meta_set(const char *path, const struct ext4_inode_meta *meta,
+		  uint32_t *out_ino, struct ext4_inode *out_inode)
+{
+	struct ext4_inode_ref inode_ref;
+	struct ext4_mountpoint *mp = ext4_get_mount(path);
+	uint16_t inode_size;
+	size_t copy_size;
+	int r;
+
+	if (!mp)
+		return ENOENT;
+	if (!meta)
+		return EINVAL;
+	if (mp->fs.read_only)
+		return EROFS;
+
+	EXT4_MP_LOCK(mp);
+
+	r = ext4_trans_get_inode_ref(path, mp, &inode_ref);
+	if (r != EOK)
+		goto Finish;
+
+	inode_size = ext4_get16(&mp->fs.sb, inode_size);
+
+	if (meta->mask & EXT4_META_UID_GID) {
+		ext4_inode_set_uid(inode_ref.inode, meta->uid);
+		ext4_inode_set_gid(inode_ref.inode, meta->gid);
+	}
+	if (meta->mask & EXT4_META_MODE) {
+		uint32_t orig_mode =
+			ext4_inode_get_mode(&mp->fs.sb, inode_ref.inode);
+		orig_mode &= ~0xFFFu;
+		orig_mode |= (meta->mode & 0xFFFu);
+		ext4_inode_set_mode(&mp->fs.sb, inode_ref.inode, orig_mode);
+	}
+	if (meta->mask & EXT4_META_ATIME)
+		ext4_inode_set_access_time(inode_ref.inode, meta->atime);
+	if (meta->mask & EXT4_META_MTIME)
+		ext4_inode_set_modif_time(inode_ref.inode, meta->mtime);
+	if (meta->mask & EXT4_META_CTIME)
+		ext4_inode_set_change_inode_time(inode_ref.inode, meta->ctime);
+	if ((meta->mask & EXT4_META_CRTIME) &&
+	    inode_size > EXT4_GOOD_OLD_INODE_SIZE)
+		ext4_inode_set_crtime(inode_ref.inode, meta->crtime);
+
+	if (out_ino)
+		*out_ino = inode_ref.index;
+	if (out_inode) {
+		copy_size = inode_size < sizeof(struct ext4_inode)
+			? inode_size
+			: sizeof(struct ext4_inode);
+		memset(out_inode, 0, sizeof(struct ext4_inode));
+		memcpy(out_inode, inode_ref.inode, copy_size);
+	}
+
+	if (meta->mask != 0)
+		inode_ref.dirty = true;
+	r = ext4_trans_put_inode_ref(mp, &inode_ref);
+
+Finish:
+	EXT4_MP_UNLOCK(mp);
+	return r;
+}
+
 static int ext4_fsymlink_set(ext4_file *f, const void *buf, uint32_t size)
 {
 	struct ext4_inode_ref ref;

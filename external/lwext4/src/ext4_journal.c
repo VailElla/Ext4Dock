@@ -847,7 +847,6 @@ jbd_iterate_block_table(struct jbd_fs *jbd_fs,
 		if (tag_info.last_tag)
 			break;
 
-		prev_tag_ptr = tag_ptr;
 		tag_ptr += tag_info.tag_bytes;
 		tag_tbl_size -= tag_info.tag_bytes;
 	}
@@ -1329,8 +1328,14 @@ static void jbd_journal_flush_trans(struct jbd_trans *trans)
 		/* The buffer is not yet flushed. */
 		buf = ext4_bcache_find_get(fs->bdev->bc, &block,
 					   jbd_buf->block_rec->lba);
-		if (!(buf && ext4_bcache_test_flag(buf, BC_UPTODATE) &&
-		      jbd_buf->block_rec->trans == trans)) {
+		if (buf && ext4_bcache_test_flag(buf, BC_UPTODATE) &&
+		    ext4_bcache_test_flag(buf, BC_DIRTY) &&
+		    buf->end_write == jbd_trans_end_write &&
+		    jbd_buf->block_rec->trans != fs->curr_trans) {
+			/* Flush the latest committed version in bcache once,
+			 * retiring all older checkpoint entries for this LBA. */
+			ext4_block_flush_buf(fs->bdev, buf);
+		} else {
 			int r;
 			struct ext4_block jbd_block = EXT4_BLOCK_ZERO();
 			r = jbd_block_get(journal->jbd_fs,
@@ -1343,8 +1348,7 @@ static void jbd_journal_flush_trans(struct jbd_trans *trans)
 			r = ext4_blocks_set_direct(fs->bdev, tmp_data,
 					jbd_buf->block_rec->lba, 1);
 			jbd_trans_end_write(fs->bdev->bc, buf, r, jbd_buf);
-		} else
-			ext4_block_flush_buf(fs->bdev, buf);
+		}
 
 		if (buf)
 			ext4_block_set(fs->bdev, &block);

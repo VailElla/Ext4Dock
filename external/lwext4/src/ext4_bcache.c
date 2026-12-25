@@ -73,6 +73,7 @@ int ext4_bcache_init_dynamic(struct ext4_bcache *bc, uint32_t cnt,
 	ext4_assert(bc && cnt && itemsize);
 
 	memset(bc, 0, sizeof(struct ext4_bcache));
+	TAILQ_INIT(&bc->dirty_list);
 
 	bc->cnt = cnt;
 	bc->itemsize = itemsize;

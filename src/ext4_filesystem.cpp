@@ -50,26 +50,6 @@ uint32_t current_unix_time()
         seconds > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : seconds);
 }
 
-void set_created_timestamps(const char* path)
-{
-    uint32_t now = current_unix_time();
-    int atime_rc = ext4_atime_set(path, now);
-    int mtime_rc = ext4_mtime_set(path, now);
-    int ctime_rc = ext4_ctime_set(path, now);
-    int crtime_rc = ext4_crtime_set(path, now);
-    dbg("Timestamps(create): '%s' now=%u rc=%d/%d/%d/%d",
-        path, now, atime_rc, mtime_rc, ctime_rc, crtime_rc);
-}
-
-void set_modified_timestamps(const char* path)
-{
-    uint32_t now = current_unix_time();
-    int mtime_rc = ext4_mtime_set(path, now);
-    int ctime_rc = ext4_ctime_set(path, now);
-    dbg("Timestamps(modify): '%s' now=%u rc=%d/%d",
-        path, now, mtime_rc, ctime_rc);
-}
-
 std::string parent_path_for(const std::string& path,
                             const std::string& mount_point)
 {
@@ -83,23 +63,29 @@ std::string parent_path_for(const std::string& path,
     return path.substr(0, separator);
 }
 
-bool inherit_created_metadata(const std::string& path,
-                              const std::string& mount_point,
-                              bool is_directory)
+bool apply_created_metadata(const std::string& path,
+                            const std::string& mount_point,
+                            bool is_directory,
+                            uint32_t* out_ino,
+                            struct ext4_inode* out_inode)
 {
     std::string parent = parent_path_for(path, mount_point);
-    uint32_t parent_uid = 0;
-    uint32_t parent_gid = 0;
-    uint32_t parent_mode = 0;
+    uint32_t parent_ino = 0;
+    struct ext4_inode parent_inode;
+    struct ext4_sblock* sb = nullptr;
+    if (ext4_get_sblock(mount_point.c_str(), &sb) != EOK || !sb)
+        return false;
 
-    int owner_get_rc = ext4_owner_get(parent.c_str(),
-                                      &parent_uid, &parent_gid);
-    int mode_get_rc = ext4_mode_get(parent.c_str(), &parent_mode);
-    if (owner_get_rc != EOK || mode_get_rc != EOK) {
-        dbg("Metadata(create): parent='%s' lookup failed rc=%d/%d",
-            parent.c_str(), owner_get_rc, mode_get_rc);
+    int parent_rc = ext4_raw_inode_fill(parent.c_str(), &parent_ino, &parent_inode);
+    if (parent_rc != EOK) {
+        dbg("Metadata(create): parent='%s' lookup failed rc=%d",
+            parent.c_str(), parent_rc);
         return false;
     }
+
+    uint32_t parent_uid = ext4_inode_get_uid(&parent_inode);
+    uint32_t parent_gid = ext4_inode_get_gid(&parent_inode);
+    uint32_t parent_mode = ext4_inode_get_mode(sb, &parent_inode);
 
     uint32_t child_mode = is_directory
         ? (parent_mode & 0777u)
@@ -107,14 +93,37 @@ bool inherit_created_metadata(const std::string& path,
     if (is_directory && (parent_mode & 02000u))
         child_mode |= 02000u;
 
-    int owner_set_rc = ext4_owner_set(path.c_str(), parent_uid, parent_gid);
-    int mode_set_rc = ext4_mode_set(path.c_str(), child_mode);
-    dbg("Metadata(create): '%s' parent='%s' uid=%u gid=%u mode=0%04o "
-        "rc=%d/%d",
-        path.c_str(), parent.c_str(), parent_uid, parent_gid,
-        child_mode, owner_set_rc, mode_set_rc);
+    uint32_t now = current_unix_time();
+    struct ext4_inode_meta meta = {};
+    meta.mask = EXT4_META_UID_GID | EXT4_META_MODE |
+                EXT4_META_ATIME | EXT4_META_MTIME |
+                EXT4_META_CTIME | EXT4_META_CRTIME;
+    meta.uid = parent_uid;
+    meta.gid = parent_gid;
+    meta.mode = child_mode;
+    meta.atime = now;
+    meta.mtime = now;
+    meta.ctime = now;
+    meta.crtime = now;
 
-    return owner_set_rc == EOK && mode_set_rc == EOK;
+    int rc = ext4_meta_set(path.c_str(), &meta, out_ino, out_inode);
+    dbg("Metadata(create): '%s' parent='%s' uid=%u gid=%u mode=0%04o rc=%d",
+        path.c_str(), parent.c_str(), parent_uid, parent_gid, child_mode, rc);
+    return rc == EOK;
+}
+
+int set_modified_timestamps(const char* path,
+                            uint32_t* out_ino = nullptr,
+                            struct ext4_inode* out_inode = nullptr)
+{
+    uint32_t now = current_unix_time();
+    struct ext4_inode_meta meta = {};
+    meta.mask = EXT4_META_MTIME | EXT4_META_CTIME;
+    meta.mtime = now;
+    meta.ctime = now;
+    int rc = ext4_meta_set(path, &meta, out_ino, out_inode);
+    dbg("Timestamps(modify): '%s' now=%u rc=%d", path, now, rc);
+    return rc;
 }
 
 } // namespace
@@ -341,6 +350,9 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
         rc = ext4_journal_start(mount_point_.c_str());
         if (rc != EOK)
             dbg("Mount: ext4_journal_start failed rc=%d (non-fatal)", rc);
+        rc = ext4_cache_write_back(mount_point_.c_str(), true);
+        if (rc != EOK)
+            dbg("Mount: ext4_cache_write_back(true) failed rc=%d", rc);
     }
 
     FSP_FSCTL_VOLUME_PARAMS volume_params;
@@ -355,6 +367,7 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     volume_params.UnicodeOnDisk = TRUE;
     volume_params.PersistentAcls = TRUE;
     volume_params.ReadOnlyVolume = read_only ? TRUE : FALSE;
+    volume_params.UmFileContextIsUserContext2 = 1;
     wcscpy_s(volume_params.FileSystemName,
              sizeof(volume_params.FileSystemName) / sizeof(WCHAR), L"ext4");
 
@@ -366,8 +379,10 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
 
     if (!NT_SUCCESS(status)) {
         dbg("Mount: FspFileSystemCreate failed status=0x%08lX", status);
-        if (!read_only_)
+        if (!read_only_) {
+            ext4_cache_write_back(mount_point_.c_str(), false);
             ext4_journal_stop(mount_point_.c_str());
+        }
         ext4_umount(mount_point_.c_str());
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
@@ -376,16 +391,16 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     }
 
     fs_->UserContext = this;
-    FspFileSystemSetOperationGuardStrategy(
-        fs_, FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_COARSE);
 
     status = FspFileSystemSetMountPoint(fs_, const_cast<PWSTR>(mount_point));
     if (!NT_SUCCESS(status)) {
         dbg("Mount: FspFileSystemSetMountPoint failed status=0x%08lX", status);
         FspFileSystemDelete(fs_);
         fs_ = nullptr;
-        if (!read_only_)
+        if (!read_only_) {
+            ext4_cache_write_back(mount_point_.c_str(), false);
             ext4_journal_stop(mount_point_.c_str());
+        }
         ext4_umount(mount_point_.c_str());
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
@@ -396,14 +411,18 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     // Release mutex before starting dispatcher so incoming callbacks can run.
     lock.unlock();
 
-    status = FspFileSystemStartDispatcher(fs_, 0);
+    // lwext4 serializes on global_ext4_mutex(), so 2 dispatcher threads avoid
+    // 16-thread SRWLOCK spin contention while still avoiding reentrancy stalls.
+    status = FspFileSystemStartDispatcher(fs_, 2);
     if (!NT_SUCCESS(status)) {
         dbg("Mount: FspFileSystemStartDispatcher failed status=0x%08lX", status);
         FspFileSystemDelete(fs_);
         fs_ = nullptr;
         std::lock_guard<std::mutex> relock(Ext4FileSystem::global_ext4_mutex());
-        if (!read_only_)
+        if (!read_only_) {
+            ext4_cache_write_back(mount_point_.c_str(), false);
             ext4_journal_stop(mount_point_.c_str());
+        }
         ext4_umount(mount_point_.c_str());
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
@@ -435,6 +454,7 @@ void Ext4FileSystem::Unmount()
 
     if (bdev_) {
         if (!read_only_) {
+            ext4_cache_write_back(mount_point_.c_str(), false);
             int rc = ext4_journal_stop(mount_point_.c_str());
             dbg("Unmount: ext4_journal_stop rc=%d", rc);
         }
@@ -700,7 +720,10 @@ NTSTATUS NTAPI Ext4FileSystem::OnCreate(FSP_FILE_SYSTEM* FileSystem,
         ext4_fclose(&f);
     }
 
-    if (!inherit_created_metadata(path, self->mount_point_, is_directory)) {
+    uint32_t created_ino = 0;
+    struct ext4_inode created_inode;
+    if (!apply_created_metadata(path, self->mount_point_, is_directory,
+                                &created_ino, &created_inode)) {
         dbg("Create: failed to apply inherited metadata, rolling back '%s'",
             path.c_str());
         if (is_directory)
@@ -710,11 +733,16 @@ NTSTATUS NTAPI Ext4FileSystem::OnCreate(FSP_FILE_SYSTEM* FileSystem,
         return STATUS_UNSUCCESSFUL;
     }
 
-    set_created_timestamps(path.c_str());
-
-    NTSTATUS status = self->FillFileInfo(path.c_str(), FileInfo);
-    if (!NT_SUCCESS(status))
-        return status;
+    struct ext4_sblock* sb = nullptr;
+    if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
+        const char* slash = strrchr(path.c_str(), '/');
+        const char* basename = slash ? (slash + 1) : path.c_str();
+        FillFileInfoFromInode(sb, created_ino, &created_inode, basename, FileInfo);
+    } else {
+        NTSTATUS status = self->FillFileInfo(path.c_str(), FileInfo);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     auto* ctx = new Ext4FileContext{};
     ctx->path.assign(FileName);
@@ -750,7 +778,17 @@ NTSTATUS NTAPI Ext4FileSystem::OnOverwrite(FSP_FILE_SYSTEM* FileSystem,
         return ErrnoToNtStatus(rc);
     ext4_fclose(&f);
 
-    set_modified_timestamps(path.c_str());
+    uint32_t ino = 0;
+    struct ext4_inode raw_inode;
+    if (set_modified_timestamps(path.c_str(), &ino, &raw_inode) == EOK) {
+        struct ext4_sblock* sb = nullptr;
+        if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
+            const char* slash = strrchr(path.c_str(), '/');
+            const char* basename = slash ? (slash + 1) : path.c_str();
+            FillFileInfoFromInode(sb, ino, &raw_inode, basename, FileInfo);
+            return STATUS_SUCCESS;
+        }
+    }
 
     return self->FillFileInfo(path.c_str(), FileInfo);
 }
@@ -919,7 +957,17 @@ NTSTATUS NTAPI Ext4FileSystem::OnWrite(FSP_FILE_SYSTEM* FileSystem,
     }
 
     *PBytesTransferred = static_cast<ULONG>(bytes_written);
-    set_modified_timestamps(path.c_str());
+    uint32_t ino = 0;
+    struct ext4_inode raw_inode;
+    if (set_modified_timestamps(path.c_str(), &ino, &raw_inode) == EOK) {
+        struct ext4_sblock* sb = nullptr;
+        if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
+            const char* slash = strrchr(path.c_str(), '/');
+            const char* basename = slash ? (slash + 1) : path.c_str();
+            FillFileInfoFromInode(sb, ino, &raw_inode, basename, FileInfo);
+            return STATUS_SUCCESS;
+        }
+    }
 
     return self->FillFileInfo(path.c_str(), FileInfo);
 }
@@ -1061,17 +1109,37 @@ NTSTATUS NTAPI Ext4FileSystem::OnSetBasicInfo(FSP_FILE_SYSTEM* FileSystem,
         return static_cast<uint32_t>(secs > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : secs);
     };
 
-    if (LastAccessTime != 0 && LastAccessTime != static_cast<UINT64>(-1))
-        ext4_atime_set(path.c_str(), filetime_to_unix(LastAccessTime));
+    struct ext4_inode_meta meta = {};
+    if (LastAccessTime != 0 && LastAccessTime != static_cast<UINT64>(-1)) {
+        meta.mask |= EXT4_META_ATIME;
+        meta.atime = filetime_to_unix(LastAccessTime);
+    }
+    if (LastWriteTime != 0 && LastWriteTime != static_cast<UINT64>(-1)) {
+        meta.mask |= EXT4_META_MTIME;
+        meta.mtime = filetime_to_unix(LastWriteTime);
+    }
+    if (CreationTime != 0 && CreationTime != static_cast<UINT64>(-1)) {
+        meta.mask |= EXT4_META_CRTIME;
+        meta.crtime = filetime_to_unix(CreationTime);
+    }
+    if (ChangeTime != 0 && ChangeTime != static_cast<UINT64>(-1)) {
+        meta.mask |= EXT4_META_CTIME;
+        meta.ctime = filetime_to_unix(ChangeTime);
+    }
 
-    if (LastWriteTime != 0 && LastWriteTime != static_cast<UINT64>(-1))
-        ext4_mtime_set(path.c_str(), filetime_to_unix(LastWriteTime));
-
-    if (CreationTime != 0 && CreationTime != static_cast<UINT64>(-1))
-        ext4_crtime_set(path.c_str(), filetime_to_unix(CreationTime));
-
-    if (ChangeTime != 0 && ChangeTime != static_cast<UINT64>(-1))
-        ext4_ctime_set(path.c_str(), filetime_to_unix(ChangeTime));
+    if (meta.mask != 0) {
+        uint32_t ino = 0;
+        struct ext4_inode raw_inode;
+        if (ext4_meta_set(path.c_str(), &meta, &ino, &raw_inode) == EOK) {
+            struct ext4_sblock* sb = nullptr;
+            if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
+                const char* slash = strrchr(path.c_str(), '/');
+                const char* basename = slash ? (slash + 1) : path.c_str();
+                FillFileInfoFromInode(sb, ino, &raw_inode, basename, FileInfo);
+                return STATUS_SUCCESS;
+            }
+        }
+    }
 
     return self->FillFileInfo(path.c_str(), FileInfo);
 }
@@ -1106,7 +1174,17 @@ NTSTATUS NTAPI Ext4FileSystem::OnSetFileSize(FSP_FILE_SYSTEM* FileSystem,
     if (rc != EOK)
         return ErrnoToNtStatus(rc);
 
-    set_modified_timestamps(path.c_str());
+    uint32_t ino = 0;
+    struct ext4_inode raw_inode;
+    if (set_modified_timestamps(path.c_str(), &ino, &raw_inode) == EOK) {
+        struct ext4_sblock* sb = nullptr;
+        if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
+            const char* slash = strrchr(path.c_str(), '/');
+            const char* basename = slash ? (slash + 1) : path.c_str();
+            FillFileInfoFromInode(sb, ino, &raw_inode, basename, FileInfo);
+            return STATUS_SUCCESS;
+        }
+    }
 
     return self->FillFileInfo(path.c_str(), FileInfo);
 }
@@ -1205,8 +1283,17 @@ NTSTATUS NTAPI Ext4FileSystem::OnRename(FSP_FILE_SYSTEM* FileSystem,
     if (rc != EOK)
         return ErrnoToNtStatus(rc);
 
-    if (ctx)
-        ctx->path.assign(NewFileName);
+    std::wstring old_wpath = ctx ? ctx->path : std::wstring(FileName);
+    std::wstring new_wpath(NewFileName);
+    std::wstring old_prefix = old_wpath + L"\\";
+    for (auto* open_ctx : self->valid_contexts_) {
+        if (open_ctx->path == old_wpath) {
+            open_ctx->path = new_wpath;
+        } else if (open_ctx->path.size() > old_prefix.size() &&
+                   open_ctx->path.compare(0, old_prefix.size(), old_prefix) == 0) {
+            open_ctx->path = new_wpath + open_ctx->path.substr(old_wpath.size());
+        }
+    }
 
     return STATUS_SUCCESS;
 }
@@ -1235,7 +1322,7 @@ NTSTATUS NTAPI Ext4FileSystem::OnFlush(FSP_FILE_SYSTEM* FileSystem,
 VOID NTAPI Ext4FileSystem::OnCleanup(FSP_FILE_SYSTEM* FileSystem,
     PVOID FileContext, PWSTR FileName, ULONG Flags)
 {
-    if (!FileContext || !FileName)
+    if (!FileContext)
         return;
 
     auto* self = GetSelf(FileSystem);
@@ -1248,9 +1335,8 @@ VOID NTAPI Ext4FileSystem::OnCleanup(FSP_FILE_SYSTEM* FileSystem,
     if (self->valid_contexts_.find(ctx) == self->valid_contexts_.end())
         return;
 
-    std::string path = self->ToExt4Path(ctx->path.c_str());
-
     if (Flags & FspCleanupDelete) {
+        std::string path = self->ToExt4Path(FileName ? FileName : ctx->path.c_str());
         if (ctx->is_directory)
             ext4_dir_rm(path.c_str());
         else
