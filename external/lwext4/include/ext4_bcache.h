@@ -80,7 +80,7 @@ struct ext4_buf {
 	uint32_t lru_prio;
 
 	/**@brief   LRU id.*/
-	uint32_t lru_id;
+	uint64_t lru_id;
 
 	/**@brief   Reference count table*/
 	uint32_t refctr;
@@ -90,6 +90,9 @@ struct ext4_buf {
 
 	/**@brief   Whether or not buffer is on dirty list.*/
 	bool on_dirty_list;
+
+	/**@brief   Whether or not buffer is in LRU tree.*/
+	bool on_lru;
 
 	/**@brief   LBA tree node*/
 	RB_ENTRY(ext4_buf) lba_node;
@@ -124,7 +127,7 @@ struct ext4_bcache {
 	uint32_t itemsize;
 
 	/**@brief   Last recently used counter*/
-	uint32_t lru_ctr;
+	uint64_t lru_ctr;
 
 	/**@brief   Currently referenced datablocks*/
 	uint32_t ref_blocks;

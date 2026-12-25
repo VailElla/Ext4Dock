@@ -165,8 +165,11 @@ void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 		ext4_dbg(DEBUG_BCACHE, DBG_WARN "Buffer is still referenced. "
 				"lba: %" PRIu64 ", refctr: %" PRIu32 "\n",
 				buf->lba, buf->refctr);
-	} else
+	}
+	if (buf->on_lru) {
 		RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+		buf->on_lru = false;
+	}
 
 	RB_REMOVE(ext4_buf_lba, &bc->lba_root, buf);
 
@@ -195,8 +198,13 @@ void ext4_bcache_invalidate_lba(struct ext4_bcache *bc,
 				uint64_t from,
 				uint32_t cnt)
 {
+	if (!cnt)
+		return;
 	uint64_t end = from + cnt - 1;
-	struct ext4_buf *tmp = ext4_buf_lookup(bc, from), *buf;
+	struct ext4_buf key;
+	memset(&key, 0, sizeof(key));
+	key.lba = from;
+	struct ext4_buf *tmp = RB_NFIND(ext4_buf_lba, &bc->lba_root, &key), *buf;
 	RB_FOREACH_FROM(buf, ext4_buf_lba, tmp) {
 		if (buf->lba > end)
 			break;
@@ -213,10 +221,13 @@ ext4_bcache_find_get(struct ext4_bcache *bc, struct ext4_block *b,
 	if (buf) {
 		/* If buffer is not referenced. */
 		if (!buf->refctr) {
+			if (buf->on_lru) {
+				RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+				buf->on_lru = false;
+			}
 			/* Assign new value to LRU id and increment LRU counter
 			 * by 1*/
 			buf->lru_id = ++bc->lru_ctr;
-			RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
 			if (ext4_bcache_test_flag(buf, BC_DIRTY))
 				ext4_bcache_remove_dirty_node(bc, buf);
 
@@ -282,12 +293,25 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 	/*Check if someone don't try free unreferenced block cache.*/
 	ext4_assert(buf->refctr);
 
+	/* Fail safely in release builds if caller passes a released or
+	 * unreferenced block descriptor instead of underflowing refctr. */
+	if (!b->lb_id || !buf || !buf->refctr) {
+		b->lb_id = 0;
+		b->buf = NULL;
+		b->data = 0;
+		return EINVAL;
+	}
+
 	/*Just decrease reference counter*/
 	ext4_bcache_dec_ref(buf);
 
 	/* We are the last one touching this buffer, do the cleanups. */
 	if (!buf->refctr) {
-		RB_INSERT(ext4_buf_lru, &bc->lru_root, buf);
+		if (!buf->on_lru) {
+			buf->lru_id = ++bc->lru_ctr;
+			if (RB_INSERT(ext4_buf_lru, &bc->lru_root, buf) == NULL)
+				buf->on_lru = true;
+		}
 		/* This buffer is ready to be flushed. */
 		if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 		    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
@@ -302,13 +326,15 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 		}
 
 		/* The buffer is invalidated...drop it. */
-		if (!ext4_bcache_test_flag(buf, BC_UPTODATE) ||
-		    ext4_bcache_test_flag(buf, BC_TMP))
+		if (!buf->refctr &&
+		    (!ext4_bcache_test_flag(buf, BC_UPTODATE) ||
+		     ext4_bcache_test_flag(buf, BC_TMP)))
 			ext4_bcache_drop_buf(bc, buf);
 
 	}
 
 	b->lb_id = 0;
+	b->buf = NULL;
 	b->data = 0;
 
 	return EOK;
