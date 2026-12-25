@@ -553,12 +553,16 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 		uint32_t offset = 0;
 
 		/* Start from the first entry in block */
-		struct ext4_dir_en *tmp_de =(void *)result.block.data;
+		struct ext4_dir_en *tmp_de = (void *)result.block.data;
 		uint16_t de_len = ext4_dir_en_get_entry_len(tmp_de);
 
 		/* Find direct predecessor of removed entry */
 		while ((offset + de_len) < pos) {
-			offset += ext4_dir_en_get_entry_len(tmp_de);
+			if (de_len == 0) {
+				ext4_dir_destroy_result(parent, &result);
+				return EIO;
+			}
+			offset += de_len;
 			tmp_de = (void *)(result.block.data + offset);
 			de_len = ext4_dir_en_get_entry_len(tmp_de);
 		}
@@ -569,6 +573,27 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 		uint16_t del_len;
 		del_len = ext4_dir_en_get_entry_len(result.dentry);
 		ext4_dir_en_set_entry_len(tmp_de, de_len + del_len);
+	} else {
+		/* Coalesce with an immediately following free slot (not tail)
+		 * so repeated deletions at block head do not fragment space. */
+		uint32_t block_size = ext4_sb_get_block_size(sb);
+		uint32_t usable_size = block_size;
+		if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
+			usable_size -= sizeof(struct ext4_dir_entry_tail);
+		uint16_t del_len = ext4_dir_en_get_entry_len(result.dentry);
+		while (del_len < usable_size) {
+			struct ext4_dir_en *next_de =
+				(void *)(result.block.data + del_len);
+			uint16_t next_len = ext4_dir_en_get_entry_len(next_de);
+			uint8_t next_type = ext4_dir_en_get_inode_type(sb, next_de);
+			if (next_len == 0 ||
+			    ext4_dir_en_get_inode(next_de) != 0 ||
+			    next_type == EXT4_DIRENTRY_DIR_CSUM ||
+			    del_len + next_len > usable_size)
+				break;
+			del_len = (uint16_t)(del_len + next_len);
+			ext4_dir_en_set_entry_len(result.dentry, del_len);
+		}
 	}
 
 	ext4_dir_set_csum(parent,

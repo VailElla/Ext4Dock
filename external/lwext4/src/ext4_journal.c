@@ -300,7 +300,7 @@ static void jbd_commit_csum_set(struct jbd_fs *jbd_fs,
 
 	header->chksum_type = 0;
 	header->chksum_size = 0;
-	header->chksum[0] = jbd_commit_csum(jbd_fs, header);
+	header->chksum[0] = to_be32(jbd_commit_csum(jbd_fs, header));
 }
 
 #if CONFIG_META_CSUM_ENABLE
@@ -330,11 +330,12 @@ static uint32_t jbd_block_csum(struct jbd_fs *jbd_fs, const void *buf,
 
 	if (jbd_has_csum(&jbd_fs->sb)) {
 		uint32_t block_size = jbd_get32(&jbd_fs->sb, blocksize);
+		uint32_t be_seq = to_be32(sequence);
 		/* First calculate crc32c checksum against fs uuid */
 		checksum = ext4_crc32c(EXT4_CRC32_INIT, jbd_fs->sb.uuid,
 				       sizeof(jbd_fs->sb.uuid));
 		/* Then calculate crc32c checksum against sequence no. */
-		checksum = ext4_crc32c(checksum, &sequence,
+		checksum = ext4_crc32c(checksum, &be_seq,
 				sizeof(uint32_t));
 		/* Calculate crc32c checksum against tho whole block */
 		checksum = ext4_crc32c(checksum, buf,
@@ -361,7 +362,7 @@ static void jbd_block_tag_csum_set(struct jbd_fs *jbd_fs, void *__tag,
 
 	if (ver == 2) {
 		struct jbd_block_tag *tag = __tag;
-		tag->checksum = (uint16_t)to_be32(checksum);
+		tag->checksum = to_be16((uint16_t)(checksum & 0xFFFF));
 	} else {
 		struct jbd_block_tag3 *tag = __tag;
 		tag->checksum = to_be32(checksum);
@@ -846,6 +847,7 @@ jbd_iterate_block_table(struct jbd_fs *jbd_fs,
 		if (tag_info.last_tag)
 			break;
 
+		prev_tag_ptr = tag_ptr;
 		tag_ptr += tag_info.tag_bytes;
 		tag_tbl_size -= tag_info.tag_bytes;
 	}
@@ -1443,7 +1445,6 @@ int jbd_journal_stop(struct jbd_journal *journal)
 		return r;
 
 	journal->start = 0;
-	journal->trans_id = 0;
 	jbd_journal_write_sb(journal);
 	return jbd_write_sb(journal->jbd_fs);
 }
@@ -1461,12 +1462,11 @@ static uint32_t jbd_journal_alloc_block(struct jbd_journal *journal,
 	trans->alloc_blocks++;
 	wrap(&journal->jbd_fs->sb, journal->last);
 	
-	/* If there is no space left, flush just one journalled
-	 * transaction.*/
-	if (journal->last == journal->start) {
+	/* If there is no space left, flush committed transactions until space opens. */
+	while (journal->last == journal->start && !TAILQ_EMPTY(&journal->cp_queue)) {
 		jbd_journal_purge_cp_trans(journal, true, true);
-		ext4_assert(journal->last != journal->start);
 	}
+	ext4_assert(journal->last != journal->start);
 
 	return start_block;
 }
@@ -1780,6 +1780,7 @@ static int jbd_trans_write_commit_block(struct jbd_trans *trans)
 	if (rc != EOK)
 		return rc;
 
+	memset(block.data, 0, journal->block_size);
 	header = (struct jbd_commit_header *)block.data;
 	jbd_set32(&header->header, magic, JBD_MAGIC_NUMBER);
 	jbd_set32(&header->header, blocktype, JBD_COMMIT_BLOCK);
@@ -1811,7 +1812,7 @@ static int jbd_journal_prepare(struct jbd_journal *journal,
 	int32_t tag_tbl_size = 0;
 	uint32_t desc_iblock = 0;
 	uint32_t data_iblock = 0;
-	char *tag_start = NULL, *tag_ptr = NULL;
+	char *tag_start = NULL, *tag_ptr = NULL, *prev_tag_ptr = NULL;
 	struct jbd_buf *jbd_buf, *tmp;
 	struct ext4_fs *fs = journal->jbd_fs->inode_ref.fs;
 	uint32_t checksum = EXT4_CRC32_INIT;
@@ -1901,6 +1902,7 @@ again:
 			if (rc != EOK)
 				break;
 
+			memset(desc_block.data, 0, journal->block_size);
 			bhdr = (struct jbd_bhdr *)desc_block.data;
 			jbd_set32(bhdr, magic, JBD_MAGIC_NUMBER);
 			jbd_set32(bhdr, blocktype, JBD_DESCRIPTOR_BLOCK);
@@ -1908,6 +1910,7 @@ again:
 
 			tag_start = (char *)(bhdr + 1);
 			tag_ptr = tag_start;
+			prev_tag_ptr = NULL;
 			uuid_exist = true;
 			tag_tbl_size = journal->block_size -
 				sizeof(struct jbd_bhdr);
@@ -1940,6 +1943,20 @@ again:
 				tag_tbl_size,
 				&tag_info);
 		if (rc != EOK) {
+			if (prev_tag_ptr) {
+				if (JBD_HAS_INCOMPAT_FEATURE(&journal->jbd_fs->sb,
+						JBD_FEATURE_INCOMPAT_CSUM_V3)) {
+					struct jbd_block_tag3 *pt =
+						(struct jbd_block_tag3 *)prev_tag_ptr;
+					jbd_set32(pt, flags,
+						  jbd_get32(pt, flags) | JBD_FLAG_LAST_TAG);
+				} else {
+					struct jbd_block_tag *pt =
+						(struct jbd_block_tag *)prev_tag_ptr;
+					jbd_set16(pt, flags,
+						  jbd_get16(pt, flags) | JBD_FLAG_LAST_TAG);
+				}
+			}
 			jbd_meta_csum_set(journal->jbd_fs, bhdr);
 			desc_iblock = 0;
 			rc = jbd_block_set(journal->jbd_fs, &desc_block);
@@ -1975,6 +1992,7 @@ again:
 		}
 		jbd_buf->jbd_lba = data_iblock;
 
+		prev_tag_ptr = tag_ptr;
 		tag_ptr += tag_info.tag_bytes;
 		tag_tbl_size -= tag_info.tag_bytes;
 
@@ -2022,6 +2040,7 @@ again:
 			if (rc != EOK)
 				break;
 
+			memset(desc_block.data, 0, journal->block_size);
 			bhdr = (struct jbd_bhdr *)desc_block.data;
 			jbd_set32(bhdr, magic, JBD_MAGIC_NUMBER);
 			jbd_set32(bhdr, blocktype, JBD_REVOKE_BLOCK);

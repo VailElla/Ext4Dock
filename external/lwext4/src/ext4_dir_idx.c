@@ -223,7 +223,7 @@ static uint32_t ext4_dir_dx_checksum(struct ext4_inode_ref *inode_ref, void *de,
 		uint32_t ino_gen;
 		ino_gen = to_le32(ext4_inode_get_generation(inode_ref->inode));
 
-		sz = count_offset + (count * sizeof(struct ext4_dir_idx_tail));
+		sz = count_offset + (count * sizeof(struct ext4_dir_idx_entry));
 		orig_cum = t->checksum;
 		t->checksum = 0;
 		/* Start with the filesystem metadata checksum seed. */
@@ -335,6 +335,7 @@ static void ext4_dir_set_dx_csum(struct ext4_inode_ref *inode_ref,
 		}
 
 		t = (void *)(((struct ext4_dir_idx_entry *)climit) + limit);
+		t->reserved = 0;
 		t->checksum = to_le32(ext4_dir_dx_checksum(inode_ref, dirent,
 					coff, count, t));
 	}
@@ -351,12 +352,12 @@ int ext4_dir_dx_init(struct ext4_inode_ref *dir, struct ext4_inode_ref *parent)
 	/* Load block 0, where will be index root located */
 	ext4_fsblk_t fblock;
 	uint32_t iblock = 0;
-	bool need_append =
-		(ext4_inode_get_size(&dir->fs->sb, dir->inode)
-			< EXT4_DIR_DX_INIT_BCNT)
-		? true : false;
 	struct ext4_sblock *sb = &dir->fs->sb;
 	uint32_t block_size = ext4_sb_get_block_size(&dir->fs->sb);
+	bool need_append =
+		(ext4_inode_get_size(&dir->fs->sb, dir->inode)
+			< (uint64_t)EXT4_DIR_DX_INIT_BCNT * block_size)
+		? true : false;
 	struct ext4_block block;
 
 	int rc;
@@ -374,10 +375,9 @@ int ext4_dir_dx_init(struct ext4_inode_ref *dir, struct ext4_inode_ref *parent)
 		return rc;
 
 	/* Initialize pointers to data structures */
+	memset(block.data, 0, block_size);
 	struct ext4_dir_idx_root *root = (void *)block.data;
 	struct ext4_dir_idx_rinfo *info = &(root->info);
-
-	memset(root, 0, sizeof(struct ext4_dir_idx_root));
 	struct ext4_dir_en *de;
 
 	/* Initialize dot entries */
@@ -431,6 +431,7 @@ int ext4_dir_dx_init(struct ext4_inode_ref *dir, struct ext4_inode_ref *parent)
 	}
 
 	/* Fill the whole block with empty entry */
+	memset(new_block.data, 0, block_size);
 	struct ext4_dir_en *be = (void *)new_block.data;
 
 	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
@@ -552,20 +553,34 @@ static int ext4_dir_dx_get_leaf(struct ext4_hash_info *hinfo,
 	int r;
 
 	struct ext4_dir_idx_block *tmp_dx_blk = dx_blocks;
-	struct ext4_block *tmp_blk = root_block;
+	struct ext4_block cur_blk = *root_block;
+	struct ext4_block next_blk;
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
+	size_t loaded = 0;
+
+	/* Ownership of root_block moves into dx_blocks[0..loaded-1]. */
+	memset(root_block, 0, sizeof(*root_block));
+	memset(dx_blocks, 0, 2 * sizeof(*dx_blocks));
 
 	block_size = ext4_sb_get_block_size(sb);
-	root = (struct ext4_dir_idx_root *)root_block->data;
+	root = (struct ext4_dir_idx_root *)cur_blk.data;
 	entries = (struct ext4_dir_idx_entry *)&root->en;
 	limit = ext4_dir_dx_climit_get_limit((void *)entries);
 	ind_level = ext4_dir_dx_rinfo_get_indirect_levels(&root->info);
 
+	if (ind_level > 1) {
+		ext4_block_set(inode_ref->fs->bdev, &cur_blk);
+		return EXT4_ERR_BAD_DX_DIR;
+	}
+
 	/* Walk through the index tree */
 	while (true) {
 		uint16_t cnt = ext4_dir_dx_climit_get_count((void *)entries);
-		if ((cnt == 0) || (cnt > limit))
-			return EXT4_ERR_BAD_DX_DIR;
+		if ((cnt == 0) || (cnt > limit)) {
+			ext4_block_set(inode_ref->fs->bdev, &cur_blk);
+			r = EXT4_ERR_BAD_DX_DIR;
+			goto errout;
+		}
 
 		/* Do binary search in every node */
 		p = entries + 1;
@@ -582,14 +597,20 @@ static int ext4_dir_dx_get_leaf(struct ext4_hash_info *hinfo,
 		at = p - 1;
 
 		/* Write results */
-		memcpy(&tmp_dx_blk->b, tmp_blk, sizeof(struct ext4_block));
+		tmp_dx_blk->b = cur_blk;
 		tmp_dx_blk->entries = entries;
 		tmp_dx_blk->position = at;
+		loaded++;
 
 		/* Is algorithm in the leaf? */
 		if (ind_level == 0) {
 			*dx_block = tmp_dx_blk;
 			return EOK;
+		}
+
+		if (loaded >= 2) {
+			r = EXT4_ERR_BAD_DX_DIR;
+			goto errout;
 		}
 
 		/* Goto child node */
@@ -599,13 +620,14 @@ static int ext4_dir_dx_get_leaf(struct ext4_hash_info *hinfo,
 
 		r = ext4_fs_get_inode_dblk_idx(inode_ref, n_blk, &fblk, false);
 		if (r != EOK)
-			return r;
+			goto errout;
 
-		r = ext4_trans_block_get(inode_ref->fs->bdev, tmp_blk, fblk);
+		memset(&next_blk, 0, sizeof(next_blk));
+		r = ext4_trans_block_get(inode_ref->fs->bdev, &next_blk, fblk);
 		if (r != EOK)
-			return r;
+			goto errout;
 
-		entries = ((struct ext4_dir_idx_node *)tmp_blk->data)->entries;
+		entries = ((struct ext4_dir_idx_node *)next_blk.data)->entries;
 		limit = ext4_dir_dx_climit_get_limit((void *)entries);
 
 		entry_space = block_size - sizeof(struct ext4_fake_dir_entry);
@@ -615,11 +637,12 @@ static int ext4_dir_dx_get_leaf(struct ext4_hash_info *hinfo,
 		entry_space = entry_space / sizeof(struct ext4_dir_idx_entry);
 
 		if (limit != entry_space) {
-			ext4_block_set(inode_ref->fs->bdev, tmp_blk);
-			return EXT4_ERR_BAD_DX_DIR;
+			ext4_block_set(inode_ref->fs->bdev, &next_blk);
+			r = EXT4_ERR_BAD_DX_DIR;
+			goto errout;
 		}
 
-		if (!ext4_dir_dx_csum_verify(inode_ref, (void *)tmp_blk->data)) {
+		if (!ext4_dir_dx_csum_verify(inode_ref, (void *)next_blk.data)) {
 			ext4_dbg(DEBUG_DIR_IDX,
 					DBG_WARN "HTree checksum failed."
 					"Inode: %" PRIu32", "
@@ -628,11 +651,17 @@ static int ext4_dir_dx_get_leaf(struct ext4_hash_info *hinfo,
 					n_blk);
 		}
 
+		cur_blk = next_blk;
 		++tmp_dx_blk;
 	}
 
-	/* Unreachable */
-	return EOK;
+errout:
+	for (size_t i = 0; i < loaded; ++i) {
+		if (dx_blocks[i].b.lb_id)
+			ext4_block_set(inode_ref->fs->bdev, &dx_blocks[i].b);
+	}
+	*dx_block = NULL;
+	return r;
 }
 
 /**@brief Check if the the next block would be checked during entry search.
@@ -700,8 +729,10 @@ static int ext4_dir_dx_next_block(struct ext4_inode_ref *inode_ref,
 
 		/* Don't forget to put old block (prevent memory leak) */
 		r = ext4_block_set(inode_ref->fs->bdev, &p->b);
-		if (r != EOK)
+		if (r != EOK) {
+			ext4_block_set(inode_ref->fs->bdev, &b);
 			return r;
+		}
 
 		memcpy(&p->b, &b, sizeof(b));
 		p->entries = ((struct ext4_dir_idx_node *)b.data)->entries;
@@ -757,10 +788,8 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 
 	rc = ext4_dir_dx_get_leaf(&hinfo, inode_ref, &root_block, &dx_block,
 				  dx_blocks);
-	if (rc != EOK) {
-		ext4_block_set(fs->bdev, &root_block);
+	if (rc != EOK)
 		return EXT4_ERR_BAD_DX_DIR;
-	}
 
 	do {
 		/* Load leaf block */
@@ -821,9 +850,11 @@ cleanup:
 	tmp = dx_blocks;
 
 	while (tmp <= dx_block) {
-		rc2 = ext4_block_set(fs->bdev, &tmp->b);
-		if (rc == EOK && rc2 != EOK)
-			rc = rc2;
+		if (tmp->b.lb_id) {
+			rc2 = ext4_block_set(fs->bdev, &tmp->b);
+			if (rc == EOK && rc2 != EOK)
+				rc = rc2;
+		}
 		++tmp;
 	}
 
@@ -883,6 +914,84 @@ ext4_dir_dx_insert_entry(struct ext4_inode_ref *inode_ref __unused,
 	ext4_trans_set_block_dirty(index_block->b.buf);
 }
 
+static int ext4_dir_dx_compact_block(struct ext4_inode_ref *inode_ref,
+				     struct ext4_block *data_block,
+				     uint32_t required_len,
+				     bool *can_fit)
+{
+	struct ext4_sblock *sb = &inode_ref->fs->sb;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	bool meta_csum = ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM);
+	uint32_t usable_size = block_size -
+		(meta_csum ? sizeof(struct ext4_dir_entry_tail) : 0);
+
+	*can_fit = false;
+
+	uint8_t *entry_buffer = ext4_malloc(block_size);
+	if (!entry_buffer)
+		return ENOMEM;
+
+	uint32_t real_size = 0;
+	uint32_t live_cnt = 0;
+	uint32_t last_off = 0;
+	uint32_t scan_off = 0;
+
+	while (scan_off < usable_size) {
+		struct ext4_dir_en *de = (void *)(data_block->data + scan_off);
+		uint16_t elen = ext4_dir_en_get_entry_len(de);
+		if (elen < 8 || scan_off + elen > usable_size) {
+			ext4_free(entry_buffer);
+			return EIO;
+		}
+		if (ext4_dir_en_get_inode(de) && de->name_len) {
+			uint16_t len = ext4_dir_en_get_name_len(sb, de);
+			uint32_t rec_len = 8 + len;
+			if ((rec_len % 4) != 0)
+				rec_len += 4 - (rec_len % 4);
+			if (real_size + rec_len > usable_size) {
+				ext4_free(entry_buffer);
+				return EIO;
+			}
+			memcpy(entry_buffer + real_size, de, rec_len);
+			struct ext4_dir_en *copied =
+				(void *)(entry_buffer + real_size);
+			ext4_dir_en_set_entry_len(copied, (uint16_t)rec_len);
+			last_off = real_size;
+			real_size += rec_len;
+			live_cnt++;
+		}
+		scan_off += elen;
+	}
+
+	if (live_cnt == 0 || real_size + required_len <= usable_size) {
+		memset(data_block->data, 0, block_size);
+		if (live_cnt == 0) {
+			struct ext4_dir_en *be = (void *)data_block->data;
+			ext4_dir_en_set_inode(be, 0);
+			ext4_dir_en_set_entry_len(be, (uint16_t)usable_size);
+			ext4_dir_en_set_name_len(sb, be, 0);
+			ext4_dir_en_set_inode_type(sb, be, EXT4_DE_UNKNOWN);
+		} else {
+			memcpy(data_block->data, entry_buffer, real_size);
+			struct ext4_dir_en *last_de =
+				(void *)(data_block->data + last_off);
+			ext4_dir_en_set_entry_len(
+				last_de, (uint16_t)(usable_size - last_off));
+		}
+		if (meta_csum) {
+			struct ext4_dir_entry_tail *t =
+				EXT4_DIRENT_TAIL(data_block->data, block_size);
+			ext4_dir_init_entry_tail(t);
+		}
+		ext4_dir_set_csum(inode_ref, (void *)data_block->data);
+		ext4_trans_set_block_dirty(data_block->buf);
+		*can_fit = true;
+	}
+
+	ext4_free(entry_buffer);
+	return EOK;
+}
+
 /**@brief Split directory entries to two parts preventing node overflow.
  * @param inode_ref      Directory i-node
  * @param hinfo          Hash info
@@ -899,6 +1008,9 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 	int rc = EOK;
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
 	uint32_t block_size = ext4_sb_get_block_size(&inode_ref->fs->sb);
+	bool meta_csum = ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM);
+	uint32_t usable_size = block_size -
+		(meta_csum ? sizeof(struct ext4_dir_entry_tail) : 0);
 
 	/* Allocate buffer for directory entries */
 	uint8_t *entry_buffer = ext4_malloc(block_size);
@@ -927,7 +1039,14 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 	/* Load all valid entries to the buffer */
 	struct ext4_dir_en *de = (void *)old_data_block->data;
 	uint8_t *entry_buffer_ptr = entry_buffer;
-	while ((void *)de < (void *)(old_data_block->data + block_size)) {
+	while ((void *)de < (void *)(old_data_block->data + usable_size)) {
+		size_t elen = ext4_dir_en_get_entry_len(de);
+		if (elen < 8 ||
+		    (uint8_t *)de + elen > old_data_block->data + usable_size) {
+			ext4_free(sort);
+			ext4_free(entry_buffer);
+			return EIO;
+		}
 		/* Read only valid entries */
 		if (ext4_dir_en_get_inode(de) && de->name_len) {
 			uint16_t len = ext4_dir_en_get_name_len(sb, de);
@@ -943,6 +1062,12 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 			if ((rec_len % 4) != 0)
 				rec_len += 4 - (rec_len % 4);
 
+			if (idx >= max_ecnt || real_size + rec_len > block_size) {
+				ext4_free(sort);
+				ext4_free(entry_buffer);
+				return EIO;
+			}
+
 			memcpy(entry_buffer_ptr, de, rec_len);
 
 			sort[idx].dentry = entry_buffer_ptr;
@@ -954,8 +1079,13 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 			idx++;
 		}
 
-		size_t elen = ext4_dir_en_get_entry_len(de);
 		de = (void *)((uint8_t *)de + elen);
+	}
+
+	if (idx < 2) {
+		ext4_free(sort);
+		ext4_free(entry_buffer);
+		return ENOSPC;
 	}
 
 	qsort(sort, idx, sizeof(struct ext4_dx_sort_entry),
@@ -982,32 +1112,37 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 	}
 
 	/*
-	 * Distribute entries to two blocks (by size)
-	 * - compute the half
+	 * Distribute entries to two blocks by half of actual live bytes
+	 * (not half of raw block_size) so fragmented blocks never yield mid==0.
 	 */
-	uint32_t new_hash = 0;
+	uint32_t target_half = real_size / 2;
 	uint32_t current_size = 0;
-	uint32_t mid = 0;
+	uint32_t mid = idx / 2;
 	uint32_t i;
 	for (i = 0; i < idx; ++i) {
-		if ((current_size + sort[i].rec_len) > (block_size / 2)) {
-			new_hash = sort[i].hash;
+		if ((current_size + sort[i].rec_len) > target_half) {
 			mid = i;
 			break;
 		}
-
 		current_size += sort[i].rec_len;
 	}
+	if (mid == 0)
+		mid = 1;
+	if (mid >= idx)
+		mid = idx - 1;
+
+	uint32_t new_hash = sort[mid].hash;
 
 	/* Check hash collision */
 	uint32_t continued = 0;
 	if (new_hash == sort[mid - 1].hash)
 		continued = 1;
 
+	memset(old_data_block->data, 0, block_size);
+	memset(new_data_block_tmp.data, 0, block_size);
+
 	uint32_t off = 0;
 	void *ptr;
-	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
-		block_size -= sizeof(struct ext4_dir_entry_tail);
 
 	/* First part - to the old block */
 	for (i = 0; i < mid; ++i) {
@@ -1016,9 +1151,9 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 
 		struct ext4_dir_en *t = ptr;
 		if (i < (mid - 1))
-			ext4_dir_en_set_entry_len(t, sort[i].rec_len);
+			ext4_dir_en_set_entry_len(t, (uint16_t)sort[i].rec_len);
 		else
-			ext4_dir_en_set_entry_len(t, block_size - off);
+			ext4_dir_en_set_entry_len(t, (uint16_t)(usable_size - off));
 
 		off += sort[i].rec_len;
 	}
@@ -1031,18 +1166,15 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 
 		struct ext4_dir_en *t = ptr;
 		if (i < (idx - 1))
-			ext4_dir_en_set_entry_len(t, sort[i].rec_len);
+			ext4_dir_en_set_entry_len(t, (uint16_t)sort[i].rec_len);
 		else
-			ext4_dir_en_set_entry_len(t, block_size - off);
+			ext4_dir_en_set_entry_len(t, (uint16_t)(usable_size - off));
 
 		off += sort[i].rec_len;
 	}
 
-	block_size = ext4_sb_get_block_size(&inode_ref->fs->sb);
-
 	/* Do some steps to finish operation */
-	sb = &inode_ref->fs->sb;
-	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+	if (meta_csum) {
 		struct ext4_dir_entry_tail *t;
 
 		t = EXT4_DIRENT_TAIL(old_data_block->data, block_size);
@@ -1058,7 +1190,7 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 	ext4_free(sort);
 	ext4_free(entry_buffer);
 
-	ext4_dir_dx_insert_entry(inode_ref, index_block, new_hash + continued,
+	ext4_dir_dx_insert_entry(inode_ref, index_block, new_hash | continued,
 				new_iblock);
 
 	*new_data_block = new_data_block_tmp;
@@ -1082,10 +1214,11 @@ ext4_dir_dx_split_index(struct ext4_inode_ref *ino_ref,
 	int r;
 
 	uint32_t block_size = ext4_sb_get_block_size(&ino_ref->fs->sb);
-	uint32_t entry_space = block_size - sizeof(struct ext4_fake_dir_entry);
-	uint32_t node_limit =  entry_space / sizeof(struct ext4_dir_idx_entry);
-
 	bool meta_csum = ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM);
+	uint32_t entry_space = block_size - sizeof(struct ext4_fake_dir_entry);
+	if (meta_csum)
+		entry_space -= sizeof(struct ext4_dir_idx_tail);
+	uint32_t node_limit = entry_space / sizeof(struct ext4_dir_idx_entry);
 
 	if (dxb == dx_blks)
 		e = ((struct ext4_dir_idx_root *)dxb->b.data)->en;
@@ -1125,11 +1258,11 @@ ext4_dir_dx_split_index(struct ext4_inode_ref *ino_ref,
 		if (r != EOK)
 			return r;
 
+		memset(b.data, 0, block_size);
 		struct ext4_dir_idx_node *new_node = (void *)b.data;
 		struct ext4_dir_idx_entry *new_en = new_node->entries;
 
-		memset(&new_node->fake, 0, sizeof(struct ext4_fake_dir_entry));
-		new_node->fake.entry_length = block_size;
+		new_node->fake.entry_length = to_le16((uint16_t)block_size);
 
 		/* Split leaf node */
 		if (levels > 0) {
@@ -1152,9 +1285,6 @@ ext4_dir_dx_split_index(struct ext4_inode_ref *ino_ref,
 
 			ext4_dir_dx_climit_set_count(left_climit, count_left);
 			ext4_dir_dx_climit_set_count(right_climit, count_right);
-
-			if (meta_csum)
-				entry_space -= sizeof(struct ext4_dir_idx_tail);
 
 			ext4_dir_dx_climit_set_limit(right_climit, node_limit);
 
@@ -1197,9 +1327,6 @@ ext4_dir_dx_split_index(struct ext4_inode_ref *ino_ref,
 			memcpy(new_en, e, sz);
 
 			struct ext4_dir_idx_climit *new_climit = (void*)new_en;
-			if (meta_csum)
-				entry_space -= sizeof(struct ext4_dir_idx_tail);
-
 			ext4_dir_dx_climit_set_limit(new_climit, node_limit);
 
 			/* Set values in root node */
@@ -1216,6 +1343,7 @@ ext4_dir_dx_split_index(struct ext4_inode_ref *ino_ref,
 			dxb->position = dx_blks->position - e + new_en;
 			dxb->entries = new_en;
 			dxb->b = b;
+			dx_blks[0].position = e;
 			*new_dx_block = dxb;
 
 			ext4_dir_set_dx_csum(ino_ref, (void*)dx_blks[0].b.data);
@@ -1268,14 +1396,13 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 	 * tree defined in Linux.
 	 */
 	struct ext4_dir_idx_block dx_blks[2];
-	struct ext4_dir_idx_block *dx_blk;
+	struct ext4_dir_idx_block *dx_blk = NULL;
 	struct ext4_dir_idx_block *dx_it;
+	struct ext4_block target_block = EXT4_BLOCK_ZERO();
 
 	r = ext4_dir_dx_get_leaf(&hinfo, parent, &root_blk, &dx_blk, dx_blks);
-	if (r != EOK) {
-		r = EXT4_ERR_BAD_DX_DIR;
-		goto release_index;
-	}
+	if (r != EOK)
+		return EXT4_ERR_BAD_DX_DIR;
 
 	/* Try to insert to existing data block */
 	uint32_t leaf_block_idx = ext4_dir_dx_entry_get_block(dx_blk->position);
@@ -1291,9 +1418,8 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 	 */
 	r = ext4_dir_dx_split_index(parent, dx_blks, dx_blk, &dx_blk);
 	if (r != EOK)
-		goto release_target_index;
+		goto release_index;
 
-	struct ext4_block target_block;
 	r = ext4_trans_block_get(fs->bdev, &target_block, leaf_block_addr);
 	if (r != EOK)
 		goto release_index;
@@ -1313,8 +1439,30 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 	if (r == EOK)
 		goto release_target_index;
 
+	/*
+	 * If the leaf block became fragmented after deletions, compacting it
+	 * in place can reclaim enough contiguous space without splitting (and
+	 * prevents split_data from being invoked on <2 live entries).
+	 */
+	uint32_t required_len = (uint32_t)(sizeof(struct ext4_fake_dir_entry) + name_len);
+	if ((required_len % 4) != 0)
+		required_len += 4 - (required_len % 4);
+
+	bool compacted_fits = false;
+	r = ext4_dir_dx_compact_block(parent, &target_block, required_len,
+				      &compacted_fits);
+	if (r != EOK)
+		goto release_target_index;
+
+	if (compacted_fits) {
+		r = ext4_dir_try_insert_entry(&fs->sb, parent, &target_block,
+					      child, name, name_len);
+		if (r == EOK)
+			goto release_target_index;
+	}
+
 	/* Split entries to two blocks (includes sorting by hash value) */
-	struct ext4_block new_block;
+	struct ext4_block new_block = EXT4_BLOCK_ZERO();
 	r = ext4_dir_dx_split_data(parent, &hinfo, &target_block, dx_blk,
 				    &new_block);
 	if (r != EOK) {
@@ -1332,31 +1480,37 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 						child, name, name_len);
 
 	/* Cleanup */
-	r = ext4_block_set(fs->bdev, &new_block);
-	if (r != EOK)
-		return r;
+	int nb_rc = ext4_block_set(fs->bdev, &new_block);
+	if (r == EOK && nb_rc != EOK)
+		r = nb_rc;
 
 /* Cleanup operations */
 
 release_target_index:
 	rc2 = r;
 
-	r = ext4_block_set(fs->bdev, &target_block);
-	if (r != EOK)
-		return r;
+	if (target_block.lb_id) {
+		int tb_rc = ext4_block_set(fs->bdev, &target_block);
+		if (rc2 == EOK && tb_rc != EOK)
+			rc2 = tb_rc;
+	}
 
 release_index:
 	if (r != EOK)
 		rc2 = r;
 
-	dx_it = dx_blks;
+	if (dx_blk != NULL) {
+		dx_it = dx_blks;
 
-	while (dx_it <= dx_blk) {
-		r = ext4_block_set(fs->bdev, &dx_it->b);
-		if (r != EOK)
-			return r;
+		while (dx_it <= dx_blk) {
+			if (dx_it->b.lb_id) {
+				int idx_rc = ext4_block_set(fs->bdev, &dx_it->b);
+				if (rc2 == EOK && idx_rc != EOK)
+					rc2 = idx_rc;
+			}
 
-		dx_it++;
+			dx_it++;
+		}
 	}
 
 	return rc2;
