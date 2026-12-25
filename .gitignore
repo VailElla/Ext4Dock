@@ -1,0 +1,44 @@
+# Build
+build/
+out/
+cmake-build-*/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+*.sln.docstates
+CMakeSettings.json
+CMakeUserPresets.json
+
+# Compiled
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.a
+*.pdb
+*.ilk
+*.exp
+installer/deps/*.msi
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Test files
+*.img
+*.vhd
+*.diskpart
+test_*
+
+# Release artifacts
+*.zip
+
+# Build scripts (local)
+build.bat
+build_now.bat
