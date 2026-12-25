@@ -27,7 +27,7 @@
 #include <dbt.h>
 
 // Window class name for our hidden message window
-static const wchar_t* TRAY_WND_CLASS = L"Ext4WindowsTrayClass";
+static const wchar_t* TRAY_WND_CLASS = L"Ext4DockTrayClass";
 
 // Store pointer to TrayIcon instance for the static WndProc
 static TrayIcon* g_tray_instance = nullptr;
@@ -55,7 +55,7 @@ TrayIcon::TrayIcon(MountManager& manager)
     // Docs: https://learn.microsoft.com/en-us/windows/win32/winmsg/
     //       window-features#message-only-windows
     hwnd_ = CreateWindowExW(
-        0, TRAY_WND_CLASS, L"Ext4Windows Tray",
+        0, TRAY_WND_CLASS, L"Ext4Dock Tray",
         0, 0, 0, 0, 0,
         nullptr,        // Regular hidden window (receives WM_DEVICECHANGE)
         nullptr,
@@ -101,7 +101,7 @@ void TrayIcon::CreateTrayIcon()
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAYICON;
     nid_.hIcon = icon_;
-    wcscpy_s(nid_.szTip, L"Ext4Windows - No active mounts");
+    wcscpy_s(nid_.szTip, L"Ext4Dock - No active mounts");
 
     Shell_NotifyIconW(NIM_ADD, &nid_);
 }
@@ -118,9 +118,9 @@ void TrayIcon::Update()
     prev_mount_count_ = count;
 
     if (count == 0)
-        wcscpy_s(nid_.szTip, L"Ext4Windows - No active mounts");
+        wcscpy_s(nid_.szTip, L"Ext4Dock - No active mounts");
     else
-        swprintf_s(nid_.szTip, L"Ext4Windows - %zu mount(s) active", count);
+        swprintf_s(nid_.szTip, L"Ext4Dock - %zu mount(s) active", count);
 
     nid_.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
@@ -174,7 +174,7 @@ void TrayIcon::ShowContextMenu()
     // "Open" item at the top — launches the interactive terminal.
     // MF_DEFAULT makes it bold, signaling it's the "main action"
     // (same as what double-click does).
-    AppendMenuW(menu, MF_STRING | MF_DEFAULT, IDM_OPEN, L"Open Ext4Windows");
+    AppendMenuW(menu, MF_STRING | MF_DEFAULT, IDM_OPEN, L"Open Ext4Dock");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     // Add active mounts
@@ -337,7 +337,7 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg,
                     if (!partitions.empty() && g_tray_instance) {
                         wchar_t msg[128];
                         swprintf_s(msg,
-                            L"Found %zu ext4 partition(s). Open Ext4Windows to mount.",
+                            L"Found %zu ext4 partition(s). Open Ext4Dock to mount.",
                             partitions.size());
                         g_tray_instance->ShowBalloon(
                             L"Linux Drive Detected", msg);
@@ -414,7 +414,7 @@ void TrayIcon::ViewLogs()
 {
     wchar_t temp_path[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp_path);
-    std::wstring log_path = std::wstring(temp_path) + L"ext4windows_server.log";
+    std::wstring log_path = std::wstring(temp_path) + L"ext4dock_server.log";
 
     // If log doesn't exist, create one with a tip
     if (GetFileAttributesW(log_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -422,7 +422,7 @@ void TrayIcon::ViewLogs()
         if (f) {
             fprintf(f, "No debug log yet.\n\n");
             fprintf(f, "To enable debug logging, start the server with --debug:\n");
-            fprintf(f, "  ext4windows --debug mount <image>\n");
+            fprintf(f, "  ext4dock --debug mount <image>\n");
             fprintf(f, "\nOr enable debug in Settings (option 6) in the interactive terminal.\n");
             fclose(f);
         }
@@ -463,7 +463,7 @@ void TrayIcon::ViewLogs()
 // Registry path and value name
 static const wchar_t* RUN_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* RUN_VALUE = L"Ext4Windows";
+static const wchar_t* RUN_VALUE = L"Ext4Dock";
 
 bool TrayIcon::IsAutoStartEnabled()
 {

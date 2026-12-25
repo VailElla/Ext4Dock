@@ -21,7 +21,7 @@
 
 // Named pipe path used for IPC between client and server.
 // The client sends text commands, the server responds with text.
-static const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\ext4windows";
+static const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\ext4dock";
 
 // Maximum size for a single pipe message (command or response).
 static const DWORD PIPE_BUFFER_SIZE = 4096;

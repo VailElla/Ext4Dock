@@ -73,7 +73,7 @@ static void init_console()
     CONSOLE_SCREEN_BUFFER_INFO csbi = {};
     if (GetConsoleScreenBufferInfo(g_console, &csbi))
         g_default_attr = csbi.wAttributes;
-    SetConsoleTitleW(L"Ext4Windows");
+    SetConsoleTitleW(L"Ext4Dock");
     SetConsoleOutputCP(65001);
     SetConsoleCP(65001);
 
@@ -119,7 +119,7 @@ static std::string get_config_path()
         return "";
     std::string path(appdata);
     free(appdata);
-    path += "\\Ext4Windows";
+    path += "\\Ext4Dock";
     CreateDirectoryA(path.c_str(), nullptr);
     path += "\\config.ini";
     return path;
@@ -170,7 +170,7 @@ static void save_config()
 
 static const wchar_t* AUTOSTART_RUN_KEY =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t* AUTOSTART_RUN_VALUE = L"Ext4Windows";
+static const wchar_t* AUTOSTART_RUN_VALUE = L"Ext4Dock";
 
 static bool is_autostart_enabled()
 {
@@ -380,7 +380,7 @@ static void print_banner()
         "Windows\xe3\x81\xa7Linux ext4\xe3\x83\x89\xe3\x83\xa9\xe3\x82\xa4\xe3\x83\x96\xe3\x82\x92\xe3\x83\x9e\xe3\x82\xa6\xe3\x83\xb3\xe3\x83\x88",
         "\xd0\x9c\xd0\xbe\xd0\xbd\xd1\x82\xd0\xb8\xd1\x80\xd1\x83\xd0\xb9\xd1\x82\xd0\xb5 \xd0\xb4\xd0\xb8\xd1\x81\xd0\xba\xd0\xb8 ext4 Linux \xd0\xb2 Windows"));
     set_color(CLR_GRAY);
-    printf("  github.com/Mateuscruz19/Ext4Windows\n");
+    printf("  github.com/VailElla/Ext4Dock\n");
     reset_color();
     printf("\n");
 }
@@ -486,7 +486,7 @@ static void print_main_menu()
 static void print_prompt()
 {
     set_color(CLR_BLUE);
-    printf("  ext4windows");
+    printf("  ext4dock");
     set_color(CLR_ORANGE);
     printf("> ");
     reset_color();
@@ -716,7 +716,7 @@ static std::vector<PartitionInfo> scan_with_elevation()
     std::vector<PartitionInfo> results;
     wchar_t temp_dir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp_dir);
-    std::wstring temp_file = std::wstring(temp_dir) + L"ext4windows_scan.txt";
+    std::wstring temp_file = std::wstring(temp_dir) + L"ext4dock_scan.txt";
     DeleteFileW(temp_file.c_str());
 
     wchar_t exe_path[MAX_PATH] = {};
@@ -793,7 +793,7 @@ static HANDLE open_device_elevated(const wchar_t* device_path, bool read_only)
 {
     wchar_t temp_dir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp_dir);
-    std::wstring temp_file = std::wstring(temp_dir) + L"ext4windows_handle.txt";
+    std::wstring temp_file = std::wstring(temp_dir) + L"ext4dock_handle.txt";
     DeleteFileW(temp_file.c_str());
 
     wchar_t exe_path[MAX_PATH] = {};
@@ -1184,14 +1184,14 @@ static void do_help()
 
     set_color(CLR_GRAY);
     printf("  %s\n", tr(
-        "  Ext4Windows lets you access Linux disks and partitions",
-        "  Ext4Windows permite acessar discos e particoes Linux",
-        "  Ext4Windows le permite acceder a discos y particiones Linux",
-        "  Ext4Windows ermoglicht den Zugriff auf Linux-Festplatten",
-        "  Ext4Windows vous permet d'acceder aux disques Linux",
-        "  Ext4Windows\xe8\xae\xa9\xe6\x82\xa8\xe5\x8f\xaf\xe4\xbb\xa5\xe8\xae\xbf\xe9\x97\xaeLinux\xe7\xa3\x81\xe7\x9b\x98\xe5\x92\x8c\xe5\x88\x86\xe5\x8c\xba",
-        "  Ext4Windows\xe3\x81\xa7Linux\xe3\x83\x87\xe3\x82\xa3\xe3\x82\xb9\xe3\x82\xaf\xe3\x81\xa8\xe3\x83\x91\xe3\x83\xbc\xe3\x83\x86\xe3\x82\xa3\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\xb3\xe3\x81\xab\xe3\x82\xa2\xe3\x82\xaf\xe3\x82\xbb\xe3\x82\xb9",
-        "  Ext4Windows \xd0\xbf\xd0\xbe\xd0\xb7\xd0\xb2\xd0\xbe\xd0\xbb\xd1\x8f\xd0\xb5\xd1\x82 \xd0\xbf\xd0\xbe\xd0\xbb\xd1\x83\xd1\x87\xd0\xb8\xd1\x82\xd1\x8c \xd0\xb4\xd0\xbe\xd1\x81\xd1\x82\xd1\x83\xd0\xbf \xd0\xba \xd0\xb4\xd0\xb8\xd1\x81\xd0\xba\xd0\xb0\xd0\xbc Linux"));
+        "  Ext4Dock lets you access Linux disks and partitions",
+        "  Ext4Dock permite acessar discos e particoes Linux",
+        "  Ext4Dock le permite acceder a discos y particiones Linux",
+        "  Ext4Dock ermoglicht den Zugriff auf Linux-Festplatten",
+        "  Ext4Dock vous permet d'acceder aux disques Linux",
+        "  Ext4Dock\xe8\xae\xa9\xe6\x82\xa8\xe5\x8f\xaf\xe4\xbb\xa5\xe8\xae\xbf\xe9\x97\xaeLinux\xe7\xa3\x81\xe7\x9b\x98\xe5\x92\x8c\xe5\x88\x86\xe5\x8c\xba",
+        "  Ext4Dock\xe3\x81\xa7Linux\xe3\x83\x87\xe3\x82\xa3\xe3\x82\xb9\xe3\x82\xaf\xe3\x81\xa8\xe3\x83\x91\xe3\x83\xbc\xe3\x83\x86\xe3\x82\xa3\xe3\x82\xb7\xe3\x83\xa7\xe3\x83\xb3\xe3\x81\xab\xe3\x82\xa2\xe3\x82\xaf\xe3\x82\xbb\xe3\x82\xb9",
+        "  Ext4Dock \xd0\xbf\xd0\xbe\xd0\xb7\xd0\xb2\xd0\xbe\xd0\xbb\xd1\x8f\xd0\xb5\xd1\x82 \xd0\xbf\xd0\xbe\xd0\xbb\xd1\x83\xd1\x87\xd0\xb8\xd1\x82\xd1\x8c \xd0\xb4\xd0\xbe\xd1\x81\xd1\x82\xd1\x83\xd0\xbf \xd0\xba \xd0\xb4\xd0\xb8\xd1\x81\xd0\xba\xd0\xb0\xd0\xbc Linux"));
     printf("  %s\n", tr(
         "  directly on Windows - no Linux installation needed.",
         "  direto no Windows - sem precisar instalar Linux.",

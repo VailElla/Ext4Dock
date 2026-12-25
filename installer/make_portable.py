@@ -1,5 +1,5 @@
 """
-Creates a portable release .zip for Ext4Windows.
+Creates a portable release .zip for Ext4Dock.
 
 Usage:
     python make_portable.py [version]
@@ -8,23 +8,22 @@ Example:
     python make_portable.py 1.0.0
 
 Output:
-    Ext4Windows-1.0.0-portable.zip
+    Ext4Dock-1.0.0-portable.zip
 """
 
 import os
 import sys
-import shutil
 import zipfile
 
-VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.3.0"
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.0.0"
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD_DIR = os.path.join(PROJECT_ROOT, "build")
-OUTPUT_NAME = f"Ext4Windows-{VERSION}-portable"
+OUTPUT_NAME = f"Ext4Dock-{VERSION}-portable"
 OUTPUT_ZIP = f"{OUTPUT_NAME}.zip"
 
 # Files to include in the portable release
 FILES = [
-    (os.path.join(BUILD_DIR, "ext4windows.exe"), "ext4windows.exe"),
+    (os.path.join(BUILD_DIR, "ext4dock.exe"), "ext4dock.exe"),
     (os.path.join(BUILD_DIR, "winfsp-x64.dll"), "winfsp-x64.dll"),
     (os.path.join(PROJECT_ROOT, "installer", "deps", "winfsp-2.1.25156.msi"),
      "winfsp-2.1.25156.msi"),
@@ -50,10 +49,10 @@ def main():
 
         # Add a README.txt with quick start instructions
         readme = f"""\
-Ext4Windows v{VERSION} - Portable Release
-==========================================
+Ext4Dock v{VERSION} - Portable Release
+======================================
 
-Mount ext4 Linux partitions on Windows.
+Mount modern ext4 Linux partitions and disk images on Windows (GPL-2.0).
 
 REQUIREMENTS:
   - Windows 10 or 11 (64-bit)
@@ -61,20 +60,19 @@ REQUIREMENTS:
 
 QUICK START:
   1. Install winfsp-2.1.25156.msi if WinFsp 2.1.25156 or newer is not installed
-  2. Run ext4windows.exe (interactive menu)
+  2. Run ext4dock.exe (GUI) or ext4dock.exe --tui (interactive terminal)
 
 COMMAND LINE:
-  ext4windows mount <image.img> [Z:] [--rw]
-  ext4windows scan [--rw]
-  ext4windows status
-  ext4windows unmount Z:
-  ext4windows quit
+  ext4dock mount <image.img> [Z:] [--rw]
+  ext4dock status
+  ext4dock unmount Z:
+  ext4dock quit
 
 MORE INFO:
-  https://github.com/Mateuscruz19/Ext4Windows
+  https://github.com/VailElla/Ext4Dock
 """
         zf.writestr(f"{OUTPUT_NAME}/README.txt", readme)
-        print(f"  + README.txt")
+        print("  + README.txt")
 
     final_size = os.path.getsize(OUTPUT_ZIP) / 1024
     print(f"\nDone! {OUTPUT_ZIP} ({final_size:.0f} KB)")

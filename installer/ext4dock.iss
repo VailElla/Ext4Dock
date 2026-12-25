@@ -1,29 +1,28 @@
-; Inno Setup Script for Ext4Windows
-; https://jrsoftware.org/isinfo.php
+; Inno Setup Script for Ext4Dock
+; Copyright (C) 2026 Mateus Cruz
+; Copyright (C) 2026 VailElla / Ext4Dock contributors
+; Licensed under GPL-2.0
 ;
 ; To compile this installer:
 ;   1. Install Inno Setup from https://jrsoftware.org/isdl.php
-;   2. Open this file in Inno Setup Compiler
-;   3. Click Build > Compile (or Ctrl+F9)
-;
-; The installer will be created in the "Output" folder.
+;   2. Run ISCC.exe installer\ext4dock.iss
 
-#define MyAppName "Ext4Windows"
-#define MyAppVersion "1.3.0"
-#define MyAppPublisher "Ext4Windows"
-#define MyAppURL "https://github.com/Mateuscruz19/Ext4Windows"
-#define MyAppExeName "ext4windows.exe"
+#define MyAppName "Ext4Dock"
+#define MyAppVersion "1.0.0"
+#define MyAppPublisher "VailElla / Ext4Dock"
+#define MyAppURL "https://github.com/VailElla/Ext4Dock"
+#define MyAppExeName "ext4dock.exe"
 #define WinFspMsiName "winfsp-2.1.25156.msi"
 
 [Setup]
-AppId={{E4W-2026-EXT4-WINDOWS-DRIVER}
+AppId={{E4D-2026-EXT4DOCK-VAILELLA}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
-OutputBaseFilename=Ext4Windows-{#MyAppVersion}-setup
+OutputBaseFilename=Ext4Dock-{#MyAppVersion}-setup
 SetupIconFile=..\assets\ext4windows.ico
 WizardImageFile=wizard_large.bmp
 WizardSmallImageFile=wizard_small.bmp
@@ -33,10 +32,10 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-AppMutex=Local\Ext4WindowsServer
+AppMutex=Local\Ext4DockServer
 UninstallDisplayIcon={app}\{#MyAppExeName}
 LicenseFile=..\LICENSE
-VersionInfoVersion=1.3.0.0
+VersionInfoVersion=1.0.0.0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -53,63 +52,41 @@ Name: "addtopath"; Description: "Add to system PATH"; GroupDescription: "System 
 Name: "autostart"; Description: "Start on Windows login"; GroupDescription: "System integration:"; Flags: unchecked
 
 [Files]
-; Main executable
-Source: "..\build\ext4windows.exe"; DestDir: "{app}"; Flags: ignoreversion
-
-; WinFsp runtime DLL
+Source: "..\build\ext4dock.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
-
-; Exact WinFsp system installer, downloaded and SHA-256 verified by CI.
-; dontcopy embeds it without leaving it in the application directory.
 Source: "deps\{#WinFspMsiName}"; \
     Hash: "073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a"; \
     Flags: dontcopy noencryption
-
-; Icon file (used for custom drive icons in Explorer)
-Source: "..\assets\ext4windows.ico"; DestDir: "{app}"; Flags: ignoreversion
-
-; License
+Source: "..\assets\ext4windows.ico"; DestName: "ext4dock.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-
-; Installation, dependency, and safety notes
-Source: "..\docs\INSTALL.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\docs\modern-ext4-r8-fix-record.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-; Start Menu
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\Installation and safety notes"; Filename: "{app}\INSTALL.md"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-
-; Desktop (optional)
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-; Auto-start on login (optional)
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
-    ValueType: string; ValueName: "Ext4Windows"; \
+    ValueType: string; ValueName: "Ext4Dock"; \
     ValueData: """{app}\{#MyAppExeName}"" --server"; \
     Tasks: autostart; Flags: uninsdeletevalue
 
-; Add to PATH (optional)
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; \
     ValueType: expandsz; ValueName: "Path"; \
     ValueData: "{olddata};{app}"; \
     Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-; Launch after install
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; \
     Flags: nowait postinstall skipifsilent runasoriginaluser; \
-    Check: CanLaunchExt4Windows
+    Check: CanLaunchExt4Dock
 
 [UninstallRun]
-; Stop server before uninstall
 Filename: "{app}\{#MyAppExeName}"; Parameters: "quit"; \
     Flags: runhidden waituntilterminated; RunOnceId: "StopServer"
 
 [UninstallDelete]
-; Clean up debug logs
 Type: files; Name: "{app}\debug.log"
 Type: files; Name: "{app}\*.log"
 
@@ -118,7 +95,6 @@ var
   WinFspRestartRequired: Boolean;
 
 const
-  // Required file version: 2.1.25156.0
   WinFspRequiredVersionMS = $00020001;
   WinFspRequiredVersionLS = $62440000;
 
@@ -150,7 +126,6 @@ begin
       and (VersionLS >= WinFspRequiredVersionLS));
 end;
 
-// Check if path already contains our directory
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
@@ -165,9 +140,6 @@ begin
   Result := Pos(';' + Param + ';', ';' + OrigPath + ';') = 0;
 end;
 
-// Install the exact WinFsp MSI embedded in this setup. The release workflow
-// downloads it from the official fixed-version URL and verifies its SHA-256
-// before Inno Setup is allowed to package it.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   MsiPath: String;
@@ -206,7 +178,7 @@ begin
     Result := 'WinFsp installation completed, but version 2.1.25156 or newer was not detected.';
 end;
 
-function CanLaunchExt4Windows: Boolean;
+function CanLaunchExt4Dock: Boolean;
 begin
   Result := not WinFspRestartRequired;
 end;
@@ -216,7 +188,6 @@ begin
   Result := WinFspRestartRequired;
 end;
 
-// Remove from PATH on uninstall
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Path: string;

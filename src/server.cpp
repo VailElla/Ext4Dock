@@ -56,7 +56,7 @@ static HANDLE open_partition_elevated(const std::wstring& device_path,
         return INVALID_HANDLE_VALUE;
 
     wchar_t temp_name[96] = {};
-    swprintf(temp_name, 96, L"ext4windows_handle_%lu_%llu.txt",
+    swprintf(temp_name, 96, L"ext4dock_handle_%lu_%llu.txt",
              GetCurrentProcessId(),
              static_cast<unsigned long long>(GetTickCount64()));
     std::wstring temp_file = std::wstring(temp_dir) + temp_name;
@@ -848,7 +848,7 @@ int run_server()
     //
     // Docs: https://learn.microsoft.com/en-us/windows/win32/api/
     //       synchapi/nf-synchapi-createmutexw
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\Ext4WindowsServer");
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\Ext4DockServer");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         // Another server is already running — exit silently.
         if (hMutex) CloseHandle(hMutex);
@@ -863,7 +863,7 @@ int run_server()
     if (g_debug) {
         wchar_t temp_path[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, temp_path);
-        wcscat_s(temp_path, L"ext4windows_server.log");
+        wcscat_s(temp_path, L"ext4dock_server.log");
         g_debug_file = _wfopen(temp_path, L"w");
     }
 
@@ -909,7 +909,7 @@ int run_server()
         wchar_t temp_dir[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, temp_dir);
         std::wstring result_file = std::wstring(temp_dir)
-            + L"ext4windows_update.txt";
+            + L"ext4dock_update.txt";
         DeleteFileW(result_file.c_str());
 
         // PowerShell command: fetch latest release tag from GitHub API
@@ -919,7 +919,7 @@ int run_server()
             L"[Net.ServicePointManager]::SecurityProtocol = "
             L"[Net.SecurityProtocolType]::Tls12; "
             L"$r = Invoke-RestMethod -Uri "
-            L"'https://api.github.com/repos/Mateuscruz19/Ext4Windows"
+            L"'https://api.github.com/repos/VailElla/Ext4Dock"
             L"/releases/latest' -TimeoutSec 10; "
             L"$r.tag_name | Out-File -Encoding ascii '"
             + result_file + L"'"
@@ -974,7 +974,7 @@ int run_server()
             wchar_t msg[128];
             swprintf_s(msg, L"Version %hs is available. You have v%hs.",
                        tag, EXT4W_VERSION);
-            tray.ShowBalloon(L"Ext4Windows Update", msg);
+            tray.ShowBalloon(L"Ext4Dock Update", msg);
         } else {
             dbg("UpdateCheck: up to date");
         }

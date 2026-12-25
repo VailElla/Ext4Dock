@@ -110,7 +110,7 @@ static std::wstring get_config_path()
     //   nf-shlobj_core-shgetknownfolderpath
     wchar_t* appdata = nullptr;
     SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appdata);
-    std::wstring path = std::wstring(appdata) + L"\\Ext4Windows";
+    std::wstring path = std::wstring(appdata) + L"\\Ext4Dock";
     CoTaskMemFree(appdata);
 
     // Create directory if it doesn't exist
@@ -175,7 +175,7 @@ static bool is_autostart_enabled()
         return false;
 
     DWORD type = 0, size = 0;
-    bool exists = (RegQueryValueExW(key, L"Ext4Windows", nullptr,
+    bool exists = (RegQueryValueExW(key, L"Ext4Dock", nullptr,
                    &type, nullptr, &size) == ERROR_SUCCESS);
     RegCloseKey(key);
     return exists;
@@ -193,11 +193,11 @@ static void set_autostart(bool enable)
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring val = L"\"" + std::wstring(exe) + L"\" --server";
-        RegSetValueExW(key, L"Ext4Windows", 0, REG_SZ,
+        RegSetValueExW(key, L"Ext4Dock", 0, REG_SZ,
                        (const BYTE*)val.c_str(),
                        (DWORD)((val.size() + 1) * sizeof(wchar_t)));
     } else {
-        RegDeleteValueW(key, L"Ext4Windows");
+        RegDeleteValueW(key, L"Ext4Dock");
     }
     RegCloseKey(key);
 }
@@ -608,7 +608,7 @@ static void OnWebMessageReceived(const std::wstring& message)
     if (cmd == L"GUI_VIEW_LOGS") {
         wchar_t temp[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, temp);
-        std::wstring log_path = std::wstring(temp) + L"ext4windows_server.log";
+        std::wstring log_path = std::wstring(temp) + L"ext4dock_server.log";
         if (GetFileAttributesW(log_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
             HANDLE hf = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                                     nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -627,7 +627,9 @@ static void OnWebMessageReceived(const std::wstring& message)
     // ── Open drive in Explorer ──
     if (cmd == L"GUI_OPEN_DRIVE") {
         std::wstring drive = json_get_string(message, L"drive");
-        if (!drive.empty()) {
+        if (drive.size() == 1 &&
+            ((drive[0] >= L'A' && drive[0] <= L'Z') ||
+             (drive[0] >= L'a' && drive[0] <= L'z'))) {
             std::wstring path = drive + L":\\";
             ShellExecuteW(nullptr, L"open", path.c_str(),
                            nullptr, nullptr, SW_SHOWNORMAL);
@@ -638,8 +640,10 @@ static void OnWebMessageReceived(const std::wstring& message)
     // ── Open URL ──
     if (cmd == L"GUI_OPEN_URL") {
         std::wstring url = json_get_string(message, L"url");
-        ShellExecuteW(nullptr, L"open", url.c_str(),
-                       nullptr, nullptr, SW_SHOWNORMAL);
+        if (url.rfind(L"https://", 0) == 0) {
+            ShellExecuteW(nullptr, L"open", url.c_str(),
+                           nullptr, nullptr, SW_SHOWNORMAL);
+        }
         return;
     }
 }
@@ -689,7 +693,7 @@ static void InitWebView(HWND hwnd)
     // Use a temp folder for WebView2 user data to avoid cluttering AppData
     wchar_t temp[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp);
-    std::wstring user_data = std::wstring(temp) + L"Ext4Windows_WebView2";
+    std::wstring user_data = std::wstring(temp) + L"Ext4Dock_WebView2";
 
     CreateCoreWebView2EnvironmentWithOptions(
         nullptr,                   // browserExecutableFolder (nullptr = auto-detect Edge)
@@ -703,7 +707,7 @@ static void InitWebView(HWND hwnd)
                         L"Failed to initialize WebView2.\n\n"
                         L"Make sure Microsoft Edge (or WebView2 Runtime) is installed.\n"
                         L"Download: https://developer.microsoft.com/en-us/microsoft-edge/webview2/",
-                        L"Ext4Windows", MB_ICONERROR | MB_OK);
+                        L"Ext4Dock", MB_ICONERROR | MB_OK);
                     PostQuitMessage(1);
                     return result;
                 }
@@ -972,7 +976,7 @@ int gui_main()
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = CreateSolidBrush(RGB(27, 27, 27));  // Match --bg (#1b1b1b)
-    wc.lpszClassName = L"Ext4WindowsGUI";
+    wc.lpszClassName = L"Ext4DockGUI";
 
     // Load the app icon from resources (same icon as the tray)
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));  // IDI_APPICON = 1
@@ -991,8 +995,8 @@ int gui_main()
     // ── Create the window ──
     g_hwnd = CreateWindowExW(
         0,                          // No extended styles
-        L"Ext4WindowsGUI",         // Window class name
-        L"Ext4Windows",            // Window title
+        L"Ext4DockGUI",         // Window class name
+        L"Ext4Dock",            // Window title
         WS_OVERLAPPEDWINDOW,       // Standard window with title bar, resize, etc.
         x, y, win_w, win_h,       // Position and size
         nullptr,                    // No parent window

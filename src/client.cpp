@@ -230,7 +230,7 @@ int client_main(int argc, wchar_t* argv[])
         }
 
         if (paths.empty()) {
-            fprintf(stderr, "  Usage: ext4windows mount <path> [path2 ...] [drive:] [--rw|--ro]\n");
+            fprintf(stderr, "  Usage: ext4dock mount <path> [path2 ...] [drive:] [--rw|--ro]\n");
             return 1;
         }
 
@@ -284,7 +284,7 @@ int client_main(int argc, wchar_t* argv[])
             if (argv[i][0] != L'-') { drive_idx = i; break; }
         }
         if (drive_idx == 0) {
-            fprintf(stderr, "  Usage: ext4windows unmount <drive:>\n");
+            fprintf(stderr, "  Usage: ext4dock unmount <drive:>\n");
             return 1;
         }
         char letter = static_cast<char>(argv[drive_idx][0]);

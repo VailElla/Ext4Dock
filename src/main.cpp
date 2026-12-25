@@ -51,15 +51,14 @@ static BOOL WINAPI console_ctrl_handler(DWORD type)
 static void print_banner()
 {
     printf("\n");
-    printf("  ___________         __     _____  __      __.__            .___\n");
-    printf("  \\_   _____/__  ____/  |_  /  |  |/  \\    /  \\__| ____    __| _/______  _  ________\n");
-    printf("   |    __)_\\  \\/  /\\   __\\/   |  |\\   \\/\\/   /  |/    \\  / __ |/  _ \\ \\/ \\/ /  ___/\n");
-    printf("   |        \\>    <  |  | /    ^   /\\        /|  |   |  \\/ /_/ (  <_> )     /\\___ \\\n");
-    printf("  /_______  /__/\\_ \\ |__| \\____   |  \\__/\\  / |__|___|  /\\____ |\\____/ \\/\\_//____  >\n");
-    printf("          \\/      \\/           |__|       \\/          \\/      \\/                 \\/\n");
+    printf("   _____     _   _  _   ____             _    \n");
+    printf("  | ____|_ _| |_| || | |  _ \\  ___   ___| | __\n");
+    printf("  |  _| \\ \\ / __| || |_| | | |/ _ \\ / __| |/ /\n");
+    printf("  | |___ >  < |_|__   _| |_| | (_) | (__|   < \n");
+    printf("  |_____/_/\\_\\__|  |_| |____/ \\___/ \\___|_|\\_\\\n");
     printf("\n");
-    printf("  Mount ext4 Linux drives on Windows\n");
-    printf("  github.com/Mateuscruz19/Ext4Windows\n");
+    printf("  Mount modern ext4 drives and images on Windows (GPL-2.0)\n");
+    printf("  github.com/VailElla/Ext4Dock\n");
     printf("\n");
 }
 
@@ -81,27 +80,27 @@ static void print_usage()
 {
     print_banner();
     printf("  USAGE:\n");
-    printf("    ext4windows mount <path> [drive:] [--rw]   Mount via background server\n");
-    printf("    ext4windows unmount <drive:>                Unmount a drive\n");
-    printf("    ext4windows status                         Show active mounts\n");
-    printf("    ext4windows quit                           Stop server and unmount all\n");
+    printf("    ext4dock mount <path> [drive:] [--rw]   Mount via background server\n");
+    printf("    ext4dock unmount <drive:>               Unmount a drive\n");
+    printf("    ext4dock status                         Show active mounts\n");
+    printf("    ext4dock quit                           Stop server and unmount all\n");
     printf("\n");
     printf("  LEGACY (blocking, no server):\n");
-    printf("    ext4windows <image-file> [drive:] [--rw]   Mount and block terminal\n");
-    printf("    ext4windows --scan [drive:]                Detect ext4 partitions\n");
+    printf("    ext4dock <image-file> [drive:] [--rw]   Mount and block terminal\n");
+    printf("    ext4dock --scan [drive:]                Detect ext4 partitions\n");
     printf("\n");
     printf("  EXAMPLES:\n");
-    printf("    ext4windows mount C:\\linux.img Z: --rw    Mount image (background)\n");
-    printf("    ext4windows status                        Show what's mounted\n");
-    printf("    ext4windows unmount Z:                    Unmount Z:\n");
-    printf("    ext4windows C:\\linux.img Z:               Legacy blocking mode\n");
+    printf("    ext4dock mount C:\\linux.img Z: --rw    Mount image (background)\n");
+    printf("    ext4dock status                        Show what's mounted\n");
+    printf("    ext4dock unmount Z:                    Unmount Z:\n");
+    printf("    ext4dock C:\\linux.img Z:               Legacy blocking mode\n");
     printf("\n");
     printf("  OPTIONS:\n");
     printf("    --rw      Mount with read-write access (default: read-only)\n");
     printf("    --debug   Print detailed debug log to stderr\n");
     printf("    --scan    List ext4 partitions (legacy mode)\n");
     printf("\n");
-    printf("  Run without arguments for interactive mode.\n");
+    printf("  Run without arguments for GUI mode (or --tui for interactive terminal).\n");
     printf("\n");
 }
 
@@ -193,8 +192,8 @@ static void print_help_text()
         "O QUE E ISSO?"));
     printf("\n");
     printf("  %s\n", tr(
-        "  Ext4Windows lets you read Linux disks and partitions",
-        "  Ext4Windows permite ler discos e particoes Linux"));
+        "  Ext4Dock lets you read and write Linux disks and partitions",
+        "  Ext4Dock permite ler e gravar discos e particoes Linux"));
     printf("  %s\n", tr(
         "  directly on Windows — no Linux installation needed.",
         "  direto no Windows — sem precisar instalar Linux."));
@@ -576,7 +575,7 @@ static std::vector<PartitionInfo> scan_with_elevation()
 
     wchar_t temp_dir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp_dir);
-    std::wstring temp_file = std::wstring(temp_dir) + L"ext4windows_scan.txt";
+    std::wstring temp_file = std::wstring(temp_dir) + L"ext4dock_scan.txt";
     DeleteFileW(temp_file.c_str());
 
     wchar_t exe_path[MAX_PATH] = {};
@@ -650,7 +649,7 @@ static HANDLE open_device_elevated(const wchar_t* device_path, bool read_only)
 {
     wchar_t temp_dir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp_dir);
-    std::wstring temp_file = std::wstring(temp_dir) + L"ext4windows_handle.txt";
+    std::wstring temp_file = std::wstring(temp_dir) + L"ext4dock_handle.txt";
     DeleteFileW(temp_file.c_str());
 
     wchar_t exe_path[MAX_PATH] = {};
