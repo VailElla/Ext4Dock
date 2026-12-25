@@ -1,5 +1,6 @@
-// Ext4Windows — Mount ext4 partitions as Windows drive letters
+// Ext4Dock — Mount ext4 partitions and images on Windows
 // Copyright (C) 2026 Mateus Cruz
+// Copyright (C) 2026 VailElla / Ext4Dock contributors
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -22,17 +23,13 @@ extern "C" {
 #include <ext4_blockdev.h>
 }
 
-// Creates an ext4_blockdev backed by a raw disk partition.
-// device_path is a Windows device path like "\\?\GLOBALROOT\Device\Harddisk1\Partition2".
-// read_only controls whether the partition is opened for writing.
-// The caller takes ownership and must call destroy_partition_blockdev() when done.
 struct ext4_blockdev* create_partition_blockdev(const wchar_t* device_path,
                                                 bool read_only);
 
-// Creates an ext4_blockdev using an already-opened HANDLE.
-// The blockdev takes ownership of the handle, retains it across internal
-// probe/remount cycles, and closes it on destroy.
 struct ext4_blockdev* create_partition_blockdev_from_handle(void* handle,
                                                             bool read_only);
+
+// Flush disk buffers for a raw partition block device.
+void flush_partition_blockdev(struct ext4_blockdev* bdev);
 
 void destroy_partition_blockdev(struct ext4_blockdev* bdev);

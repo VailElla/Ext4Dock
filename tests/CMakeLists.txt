@@ -17,6 +17,11 @@ set(TEST_INCLUDES
 
 # --- Unit tests (no ext4/WinFsp dependencies) ---
 
+add_executable(test_scan_results test_scan_results.cpp)
+target_include_directories(test_scan_results PRIVATE ${TEST_INCLUDES})
+target_link_libraries(test_scan_results PRIVATE catch2_main)
+target_compile_definitions(test_scan_results PRIVATE UNICODE _UNICODE NOMINMAX)
+
 add_executable(test_validation test_validation.cpp)
 target_include_directories(test_validation PRIVATE ${TEST_INCLUDES})
 target_link_libraries(test_validation PRIVATE catch2_main)
@@ -58,8 +63,14 @@ target_include_directories(test_modern_ext4 PRIVATE ${TEST_INCLUDES})
 target_link_libraries(test_modern_ext4 PRIVATE catch2_main lwext4)
 target_compile_definitions(test_modern_ext4 PRIVATE UNICODE _UNICODE NOMINMAX)
 
+add_executable(test_bcache_dx test_bcache_dx.cpp)
+target_include_directories(test_bcache_dx PRIVATE ${TEST_INCLUDES})
+target_link_libraries(test_bcache_dx PRIVATE catch2_main lwext4)
+target_compile_definitions(test_bcache_dx PRIVATE UNICODE _UNICODE NOMINMAX)
+
 # Register all tests with CTest
 enable_testing()
+add_test(NAME scan_results  COMMAND test_scan_results)
 add_test(NAME validation    COMMAND test_validation)
 add_test(NAME string_utils  COMMAND test_string_utils)
 add_test(NAME timestamps    COMMAND test_timestamps)
@@ -67,3 +78,4 @@ add_test(NAME permissions   COMMAND test_permissions)
 add_test(NAME format_size   COMMAND test_format_size)
 add_test(NAME blockdev      COMMAND test_blockdev)
 add_test(NAME modern_ext4   COMMAND test_modern_ext4)
+add_test(NAME bcache_dx     COMMAND test_bcache_dx)

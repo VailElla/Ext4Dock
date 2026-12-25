@@ -312,7 +312,8 @@ std::string MountManager::MountImage(const std::wstring& image_path,
     wchar_t mount_point[4] = { drive_letter, L':', L'\0' };
     char instance_id = static_cast<char>(drive_letter);
 
-    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id);
+    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id,
+                                flush_file_blockdev);
     if (!NT_SUCCESS(status)) {
         destroy_file_blockdev(bdev);
         if (status == EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED)
@@ -388,7 +389,8 @@ std::string MountManager::MountPartition(const std::wstring& device_path,
     wchar_t mount_point[4] = { drive_letter, L':', L'\0' };
     char instance_id = static_cast<char>(drive_letter);
 
-    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id);
+    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id,
+                                flush_partition_blockdev);
     if (!NT_SUCCESS(status)) {
         destroy_partition_blockdev(bdev);
         if (status == EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED)

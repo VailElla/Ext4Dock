@@ -343,7 +343,8 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
                           const wchar_t* mount_point,
                           const wchar_t* source_label,
                           bool interactive, bool read_only,
-                          void (*destroy_fn)(struct ext4_blockdev*))
+                          void (*destroy_fn)(struct ext4_blockdev*),
+                          Ext4FileSystem::FlushFn flush_fn = nullptr)
 {
     // Mount the ext4 filesystem via WinFsp
     Ext4FileSystem fs;
@@ -351,7 +352,7 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
     // mount_point is like "Z:" — take the first character.
     char instance_id = (mount_point && mount_point[0]) ?
         static_cast<char>(mount_point[0]) : 'A';
-    NTSTATUS status = fs.Mount(bdev, mount_point, read_only, instance_id);
+    NTSTATUS status = fs.Mount(bdev, mount_point, read_only, instance_id, flush_fn);
     if (!NT_SUCCESS(status)) {
         printf("\n\n");
         if (status == 0xC0000035) {
@@ -486,7 +487,7 @@ static int run(const wchar_t* image_path, const wchar_t* mount_point,
     }
 
     return mount_and_wait(bdev, mount_point, image_path, interactive,
-                          read_only, destroy_file_blockdev);
+                          read_only, destroy_file_blockdev, flush_file_blockdev);
 }
 
 // Forward declarations for functions defined later in this file
@@ -541,7 +542,7 @@ static int run_partition(const wchar_t* device_path,
     }
 
     return mount_and_wait(bdev, mount_point, display_name, interactive,
-                          read_only, destroy_partition_blockdev);
+                          read_only, destroy_partition_blockdev, flush_partition_blockdev);
 }
 
 // Check if a path looks like a Windows device path (starts with \\ or //)

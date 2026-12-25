@@ -15,9 +15,11 @@
 // with this program; if not, see <https://www.gnu.org/licenses/>.
 
 #include "partition_scanner.hpp"
+#include "sector_align.hpp"
 #include "debug_log.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // We detect Linux/ext4 partitions by:
@@ -78,32 +80,42 @@ static bool check_ext4_superblock(const wchar_t* device_path)
         return false;
     }
 
-    // The ext4 superblock starts at byte 1024. We need to read at least
-    // up to offset 0x38+2 = 58 bytes into the superblock, so 1024+58 = 1082.
-    // But disk reads must be sector-aligned (512 bytes), so read 2 sectors
-    // (1024 bytes) starting from offset 0, then read 1 more sector from
-    // offset 1024. Actually, just read 4096 bytes from offset 0 to keep
-    // it simple — superblock is at bytes 1024..2047 within that.
-    uint8_t buf[4096] = {};
+    // Detect logical sector size so 4Kn/8Kn raw partition reads stay aligned.
+    uint32_t sector_size = 4096;
+    DISK_GEOMETRY_EX geom = {};
+    DWORD returned = 0;
+    if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            nullptr, 0, &geom, sizeof(geom), &returned, nullptr)) {
+        if (is_valid_sector_size(geom.Geometry.BytesPerSector) &&
+            geom.Geometry.BytesPerSector > sector_size) {
+            sector_size = geom.Geometry.BytesPerSector;
+        }
+    }
+
+    uint8_t* buf = static_cast<uint8_t*>(_aligned_malloc(sector_size, sector_size));
+    if (!buf) {
+        CloseHandle(h);
+        return false;
+    }
+    std::memset(buf, 0, sector_size);
     DWORD bytes_read = 0;
 
-    // Seek and read — for raw disk handles, offset must be sector-aligned
     LARGE_INTEGER offset;
     offset.QuadPart = 0;
     SetFilePointerEx(h, offset, nullptr, FILE_BEGIN);
 
-    BOOL ok = ReadFile(h, buf, sizeof(buf), &bytes_read, nullptr);
+    BOOL ok = ReadFile(h, buf, sector_size, &bytes_read, nullptr);
     CloseHandle(h);
 
     if (!ok || bytes_read < 2048) {
         dbg("  check_ext4_superblock: read failed for '%ls'", device_path);
+        _aligned_free(buf);
         return false;
     }
 
-    // Superblock starts at byte 1024. Magic is at offset 0x38 within the
-    // superblock, so absolute offset 1024 + 0x38 = 1080.
     uint16_t magic = 0;
     memcpy(&magic, &buf[1024 + 0x38], 2);
+    _aligned_free(buf);
 
     dbg("  check_ext4_superblock: magic=0x%04X (expected 0x%04X)",
         magic, EXT4_SUPER_MAGIC);

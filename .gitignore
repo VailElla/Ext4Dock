@@ -1,7 +1,7 @@
 # Build
-build/
-out/
-cmake-build-*/
+/build/
+/out/
+/cmake-build-*/
 
 # IDE
 .vs/
@@ -34,7 +34,7 @@ Desktop.ini
 *.img
 *.vhd
 *.diskpart
-test_*
+!tests/test_*
 
 # Release artifacts
 *.zip
