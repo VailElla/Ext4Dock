@@ -406,6 +406,16 @@ uint64_t ext4_fsize(ext4_file *file);
 int ext4_raw_inode_fill(const char *path, uint32_t *ret_ino,
 			struct ext4_inode *inode);
 
+/**@brief Get inode directly by inode number on a mounted filesystem.
+ *
+ * @param mount_point Mount point path (e.g. "/mnt_Z/").
+ * @param ino         Inode number.
+ * @param inode       Inode internals.
+ *
+ * @return  Standard error code.*/
+int ext4_raw_inode_fill_by_ino(const char *mount_point, uint32_t ino,
+			       struct ext4_inode *inode);
+
 /**@brief Check if inode exists.
  *
  * @param path    Parh to file/dir/link.

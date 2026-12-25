@@ -79,7 +79,7 @@ uint64_t ext4_balloc_get_block_of_bgid(struct ext4_sblock *s,
 	if (ext4_get32(s, first_data_block))
 		baddr++;
 
-	baddr += bgid * ext4_get32(s, blocks_per_group);
+	baddr += (uint64_t)bgid * (uint64_t)ext4_get32(s, blocks_per_group);
 	return baddr;
 }
 
@@ -314,7 +314,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 		/* Update inode blocks count */
 		uint64_t ino_blocks;
 		ino_blocks = ext4_inode_get_blocks_count(sb, inode_ref->inode);
-		ino_blocks -= free_cnt * (block_size / EXT4_INODE_BLOCK_SIZE);
+		ino_blocks -= (uint64_t)free_cnt * (block_size / EXT4_INODE_BLOCK_SIZE);
 		ext4_inode_set_blocks_count(sb, inode_ref->inode, ino_blocks);
 		inode_ref->dirty = true;
 
@@ -358,6 +358,12 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 	uint64_t free_blocks;
 	int r;
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
+
+	/* Clamp out-of-range allocation goals (e.g. sparse writes) to valid volume range */
+	uint64_t total_blocks = ext4_sb_get_blocks_cnt(sb);
+	uint32_t first_data = ext4_get32(sb, first_data_block);
+	if (goal < first_data || goal >= total_blocks)
+		goal = first_data;
 
 	/* Load block group number for goal and relative index */
 	uint32_t bg_id = ext4_balloc_get_bgid_of_block(sb, goal);
@@ -405,6 +411,10 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			bg_ref.index);
 	}
 
+	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
+	if (idx_in_bg >= blk_in_bg)
+		idx_in_bg = first_in_bg_index;
+
 	/* Check if goal is free */
 	if (ext4_bmap_is_bit_clr(b.data, idx_in_bg)) {
 		ext4_bmap_bit_set(b.data, idx_in_bg);
@@ -420,8 +430,6 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		alloc = ext4_fs_bg_idx_to_addr(sb, idx_in_bg, bg_id);
 		goto success;
 	}
-
-	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
 
 	uint32_t end_idx = (idx_in_bg + 63) & ~63;
 	if (end_idx > blk_in_bg)

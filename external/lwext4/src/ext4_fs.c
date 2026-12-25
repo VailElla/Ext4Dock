@@ -343,8 +343,8 @@ static int ext4_fs_init_block_bitmap(struct ext4_block_group_ref *bg_ref)
 
 		group_blocks = (uint32_t)(ext4_sb_get_blocks_cnt(sb) -
 					  ext4_get32(sb, first_data_block) -
-					  ext4_get32(sb, blocks_per_group) *
-					  (ext4_block_group_cnt(sb) - 1));
+					  (uint64_t)ext4_get32(sb, blocks_per_group) *
+					  (uint64_t)(ext4_block_group_cnt(sb) - 1));
 	} else {
 		group_blocks = ext4_get32(sb, blocks_per_group);
 	}
@@ -1265,7 +1265,8 @@ int ext4_fs_truncate_inode(struct ext4_inode_ref *inode_ref, uint64_t new_size)
 ext4_fsblk_t ext4_fs_inode_to_goal_block(struct ext4_inode_ref *inode_ref)
 {
 	uint32_t grp_inodes = ext4_get32(&inode_ref->fs->sb, inodes_per_group);
-	return (inode_ref->index - 1) / grp_inodes;
+	uint32_t bg_id = (inode_ref->index - 1) / grp_inodes;
+	return ext4_fs_first_bg_block_no(&inode_ref->fs->sb, bg_id);
 }
 
 /**@brief Compute 'goal' for allocation algorithm (For blockmap).
@@ -1349,8 +1350,9 @@ static int ext4_fs_get_inode_dblk_idx_internal(struct ext4_inode_ref *inode_ref,
 {
 	struct ext4_fs *fs = inode_ref->fs;
 
-	/* For empty file is situation simple */
-	if (ext4_inode_get_size(&fs->sb, inode_ref->inode) == 0) {
+	/* For empty file is situation simple when not allocating */
+	if (!extent_create &&
+	    ext4_inode_get_size(&fs->sb, inode_ref->inode) == 0) {
 		*fblock = 0;
 		return EOK;
 	}
@@ -1741,21 +1743,23 @@ void ext4_fs_inode_links_count_inc(struct ext4_inode_ref *inode_ref)
 	uint16_t link;
 	bool is_dx;
 	link = ext4_inode_get_links_cnt(inode_ref->inode);
-	link++;
-	ext4_inode_set_links_cnt(inode_ref->inode, link);
 
 	is_dx = ext4_sb_feature_com(&inode_ref->fs->sb, EXT4_FCOM_DIR_INDEX) &&
 		ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_INDEX);
 
-	if (is_dx && link > 1) {
-		if (link >= EXT4_LINK_MAX || link == 2) {
-			ext4_inode_set_links_cnt(inode_ref->inode, 1);
+	if (is_dx && link == 1)
+		return;
 
-			uint32_t v;
-			v = ext4_get32(&inode_ref->fs->sb, features_read_only);
-			v |= EXT4_FRO_COM_DIR_NLINK;
-			ext4_set32(&inode_ref->fs->sb, features_read_only, v);
-		}
+	link++;
+	ext4_inode_set_links_cnt(inode_ref->inode, link);
+
+	if (is_dx && link >= EXT4_LINK_MAX) {
+		ext4_inode_set_links_cnt(inode_ref->inode, 1);
+
+		uint32_t v;
+		v = ext4_get32(&inode_ref->fs->sb, features_read_only);
+		v |= EXT4_FRO_COM_DIR_NLINK;
+		ext4_set32(&inode_ref->fs->sb, features_read_only, v);
 	}
 }
 

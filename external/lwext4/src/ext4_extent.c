@@ -621,8 +621,10 @@ static ext4_fsblk_t ext4_ext_find_goal(struct ext4_inode_ref *inode_ref,
 
 			if (block > ext_block)
 				return ext_pblk + (block - ext_block);
-			else
+			else if (ext_pblk > (ext_block - block))
 				return ext_pblk - (ext_block - block);
+			else
+				return ext4_fs_inode_to_goal_block(inode_ref);
 		}
 
 		/* it looks like index is empty;
@@ -691,10 +693,12 @@ ext4_extent_block_csum_set(struct ext4_inode_ref *inode_ref __unused,
 static int ext4_ext_dirty(struct ext4_inode_ref *inode_ref,
 			  struct ext4_extent_path *path)
 {
-	if (path->block.lb_id)
+	if (path->block.lb_id) {
+		ext4_extent_block_csum_set(inode_ref, path->header);
 		ext4_trans_set_block_dirty(path->block.buf);
-	else
+	} else {
 		inode_ref->dirty = true;
+	}
 
 	return EOK;
 }
@@ -1037,6 +1041,8 @@ static int ext4_ext_split_node(struct ext4_inode_ref *inode_ref,
 		if (ret != EOK)
 			goto cleanup;
 
+		memset(bh.data, 0, ext4_sb_get_block_size(&inode_ref->fs->sb));
+
 		if (i == depth) {
 			/* start copy from next extent */
 			int m = EXT_MAX_EXTENT(path[i].header) - path[i].extent;
@@ -1069,6 +1075,7 @@ static int ext4_ext_split_node(struct ext4_inode_ref *inode_ref,
 			npath[npath_at].header = neh;
 			npath[npath_at].block = bh;
 
+			ext4_extent_block_csum_set(inode_ref, neh);
 			ext4_trans_set_block_dirty(bh.buf);
 		} else {
 			int m = EXT_MAX_INDEX(path[i].header) - path[i].index;
@@ -1101,6 +1108,7 @@ static int ext4_ext_split_node(struct ext4_inode_ref *inode_ref,
 			npath[npath_at].header = neh;
 			npath[npath_at].block = bh;
 
+			ext4_extent_block_csum_set(inode_ref, neh);
 			ext4_trans_set_block_dirty(bh.buf);
 		}
 	}
@@ -1193,6 +1201,9 @@ static int ext4_ext_correct_indexes(struct ext4_inode_ref *inode_ref,
 static inline bool ext4_ext_can_prepend(struct ext4_extent *ex1,
 					struct ext4_extent *ex2)
 {
+	if (ext4_ext_is_unwritten(ex1) != ext4_ext_is_unwritten(ex2))
+		return 0;
+
 	if (ext4_ext_pblock(ex2) + ext4_ext_get_actual_len(ex2) !=
 	    ext4_ext_pblock(ex1))
 		return 0;
@@ -1221,6 +1232,9 @@ static inline bool ext4_ext_can_prepend(struct ext4_extent *ex1,
 static inline bool ext4_ext_can_append(struct ext4_extent *ex1,
 				       struct ext4_extent *ex2)
 {
+	if (ext4_ext_is_unwritten(ex1) != ext4_ext_is_unwritten(ex2))
+		return 0;
+
 	if (ext4_ext_pblock(ex1) + ext4_ext_get_actual_len(ex1) !=
 	    ext4_ext_pblock(ex2))
 		return 0;
@@ -1279,12 +1293,17 @@ static int ext4_ext_insert_leaf(struct ext4_inode_ref *inode_ref,
 		    ext4_ext_can_prepend(curp->extent, newext)) {
 			unwritten = ext4_ext_is_unwritten(curp->extent);
 			curp->extent->first_block = newext->first_block;
+			ext4_ext_store_pblock(curp->extent,
+					      ext4_ext_pblock(newext));
 			curp->extent->block_count =
 			    to_le16(ext4_ext_get_actual_len(curp->extent) +
 				    ext4_ext_get_actual_len(newext));
 			if (unwritten)
 				ext4_ext_mark_unwritten(curp->extent);
 
+			err = ext4_ext_correct_indexes(inode_ref, path);
+			if (err != EOK)
+				goto out;
 			err = ext4_ext_dirty(inode_ref, curp);
 			goto out;
 		}
@@ -1379,6 +1398,7 @@ static int ext4_ext_grow_indepth(struct ext4_inode_ref *inode_ref,
 	}
 
 	/* move top-level index/leaf into new block */
+	memset(bh.data, 0, ext4_sb_get_block_size(&inode_ref->fs->sb));
 	memmove(bh.data, inode_ref->inode->blocks,
 		sizeof(inode_ref->inode->blocks));
 
@@ -1835,8 +1855,7 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 			}
 
 			if (i)
-				ext4_block_set(inode_ref->fs->bdev,
-					       &path[i].block);
+				ext4_ext_drop_refs(inode_ref, path + i, true);
 
 			i--;
 		}

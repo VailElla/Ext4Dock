@@ -110,10 +110,11 @@ static inline ext4_fsblk_t ext4_fs_bg_idx_to_addr(struct ext4_sblock *s,
 						     uint32_t index,
 						     uint32_t bgid)
 {
+	uint64_t off = index;
 	if (ext4_get32(s, first_data_block))
-		index++;
+		off++;
 
-	return ext4_get32(s, blocks_per_group) * bgid + index;
+	return (uint64_t)ext4_get32(s, blocks_per_group) * (uint64_t)bgid + off;
 }
 
 /**@brief TODO: */
