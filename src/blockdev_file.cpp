@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -55,7 +56,7 @@ static std::wstring utf8_to_wide(const char* path)
 // On slower backing stores a cold remount can be much slower than a
 // cached read. Limit direct queueing to local NVMe volumes. Resolve the
 // actual host volume from the opened file (including junctions).
-static bool on_nvme(HANDLE image)
+static bool prefer_direct_io(HANDLE image)
 {
     wchar_t volume[MAX_PATH];
     DWORD length = GetFinalPathNameByHandleW(image, volume, MAX_PATH,
@@ -66,6 +67,17 @@ static bool on_nvme(HANDLE image)
     if (!end || end[1] != L'\\')
         return false;
     end[1] = L'\0';
+    // Keep the host cache on the system volume, where background paging
+    // and competing I/O can dominate cold reads even on a physical SSD.
+    wchar_t windows[MAX_PATH], root[MAX_PATH], system_volume[MAX_PATH];
+    DWORD n = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (!n || n >= MAX_PATH || !GetVolumePathNameW(windows, root, MAX_PATH) ||
+        !GetVolumeNameForVolumeMountPointW(root, system_volume, MAX_PATH))
+        return false;
+    system_volume[wcslen(system_volume) - 1] = L'\0'; // strip trailing slash
+    if (_wcsicmp(system_volume, volume) == 0)
+        return false;
+
     HANDLE host = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_EXISTING, 0, nullptr);
     if (host == INVALID_HANDLE_VALUE)
@@ -74,12 +86,32 @@ static bool on_nvme(HANDLE image)
     STORAGE_PROPERTY_QUERY query = {};
     query.PropertyId = StorageDeviceProperty;
     query.QueryType = PropertyStandardQuery;
-    STORAGE_DEVICE_DESCRIPTOR device = {};
+    struct {
+        STORAGE_DEVICE_DESCRIPTOR device;
+        char properties[4096];
+    } info = {};
     DWORD returned = 0;
     BOOL ok = DeviceIoControl(host, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
-                              &device, sizeof(device), &returned, nullptr);
+                              &info, sizeof(info), &returned, nullptr);
     CloseHandle(host);
-    return ok && returned >= sizeof(device) && device.BusType == BusTypeNvme;
+    const auto& device = info.device;
+    if (!ok || returned < sizeof(device) || returned > sizeof(info) ||
+        device.BusType != BusTypeNvme || !device.ProductIdOffset ||
+        device.ProductIdOffset >= returned)
+        return false;
+
+    // Virtual disks can advertise NVMe even when their backing store has
+    // very different latency. Do not rely on the bus type alone.
+    const char* model = reinterpret_cast<const char*>(&info) + device.ProductIdOffset;
+    size_t len = strnlen(model, returned - device.ProductIdOffset);
+    if (!len || len == returned - device.ProductIdOffset)
+        return false;
+    std::string product(model, len);
+    for (char& ch : product)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return product.find("virtual") == std::string::npos &&
+           product.find("nvme direct") == std::string::npos &&
+           product.find("microsoft nvme") == std::string::npos;
 }
 
 static int file_open(struct ext4_blockdev* bdev)
@@ -104,7 +136,7 @@ static int file_open(struct ext4_blockdev* bdev)
         storage.LogicalBytesPerSector == BLOCK_SIZE &&
         storage.PhysicalBytesPerSectorForPerformance <= 4096 &&
         storage.PhysicalBytesPerSectorForAtomicity <= 4096 &&
-        on_nvme(data->handle);
+        prefer_direct_io(data->handle);
     if (!data->direct) {
         if (data->handle != INVALID_HANDLE_VALUE)
             CloseHandle(data->handle);

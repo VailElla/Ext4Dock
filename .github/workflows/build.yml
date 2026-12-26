@@ -51,6 +51,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # Cache effects and available storage bandwidth differ across runners.
+          try {
+            Get-Partition -DriveLetter $pwd.Drive.Name | Get-Disk |
+              Select-Object BusType, Model | Format-Table
+          } catch { Write-Host 'Backing device information unavailable' }
           $data = [byte[]]::new(64MB)
           [Random]::new(321).NextBytes($data)
           $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
