@@ -129,20 +129,36 @@ static int file_open(struct ext4_blockdev* bdev)
 
     // lwext4 can issue individual 512-byte sectors. Never round a write
     // outwards on images hosted on 4Kn volumes or unknown storage.
-    data->handle = open_image(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+    // Even opening a noncached handle can evict cached image pages, so
+    // probe with a normal handle and keep it for the buffered path.
+    data->handle = open_image(FILE_ATTRIBUTE_NORMAL);
+    if (data->handle == INVALID_HANDLE_VALUE)
+        return EIO;
+    data->direct = false;
     FILE_STORAGE_INFO storage = {};
-    data->direct = data->handle != INVALID_HANDLE_VALUE &&
-        GetFileInformationByHandleEx(data->handle, FileStorageInfo, &storage, sizeof(storage)) &&
+    FILE_ID_INFO id = {};
+    if (GetFileInformationByHandleEx(data->handle, FileStorageInfo, &storage, sizeof(storage)) &&
         storage.LogicalBytesPerSector == BLOCK_SIZE &&
         storage.PhysicalBytesPerSectorForPerformance <= 4096 &&
         storage.PhysicalBytesPerSectorForAtomicity <= 4096 &&
-        prefer_direct_io(data->handle);
-    if (!data->direct) {
-        if (data->handle != INVALID_HANDLE_VALUE)
-            CloseHandle(data->handle);
-        data->handle = open_image(FILE_ATTRIBUTE_NORMAL);
+        prefer_direct_io(data->handle) &&
+        GetFileInformationByHandleEx(data->handle, FileIdInfo, &id, sizeof(id))) {
+        // The exclusive writer must close before reopening. Reject a path
+        // substitution rather than using geometry from a different file.
+        CloseHandle(data->handle);
+        data->handle = open_image(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+        data->direct = data->handle != INVALID_HANDLE_VALUE;
+        if (!data->direct)
+            data->handle = open_image(FILE_ATTRIBUTE_NORMAL);
         if (data->handle == INVALID_HANDLE_VALUE)
             return EIO;
+        FILE_ID_INFO reopened = {};
+        if (!GetFileInformationByHandleEx(data->handle, FileIdInfo, &reopened, sizeof(reopened)) ||
+            std::memcmp(&id, &reopened, sizeof(id)) != 0) {
+            CloseHandle(data->handle);
+            data->handle = INVALID_HANDLE_VALUE;
+            return EIO;
+        }
     }
 
     LARGE_INTEGER size = {};
