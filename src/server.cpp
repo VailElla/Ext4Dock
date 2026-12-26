@@ -302,7 +302,7 @@ std::string MountManager::MountImage(const std::wstring& image_path,
     }
 
     // Create block device from image file
-    struct ext4_blockdev* bdev = create_file_blockdev(utf8_path.c_str());
+    struct ext4_blockdev* bdev = create_file_blockdev(utf8_path.c_str(), !read_write);
     if (!bdev) {
         return "ERROR Failed to create block device for: " + utf8_path;
     }
@@ -312,14 +312,12 @@ std::string MountManager::MountImage(const std::wstring& image_path,
     wchar_t mount_point[4] = { drive_letter, L':', L'\0' };
     char instance_id = static_cast<char>(drive_letter);
 
-    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id,
-                                flush_file_blockdev);
+    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id);
     if (!NT_SUCCESS(status)) {
         destroy_file_blockdev(bdev);
-        if (status == EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED)
-            return "ERROR Linux orphan recovery is required. Boot Linux, "
-                   "mount this filesystem, shut Linux down cleanly, then "
-                   "retry read-write. Read-only mounting is available.";
+        if (status == EXT4W_STATUS_RECOVERY_REQUIRED)
+            return "ERROR Check the unmounted filesystem in Linux before "
+                   "retrying read-write. Read-only mounting is available.";
         if (status == EXT4W_STATUS_UNSUPPORTED_RW_FEATURE)
             return "ERROR This filesystem uses a feature that this build "
                    "cannot safely write. Mount it read-only instead.";
@@ -389,14 +387,12 @@ std::string MountManager::MountPartition(const std::wstring& device_path,
     wchar_t mount_point[4] = { drive_letter, L':', L'\0' };
     char instance_id = static_cast<char>(drive_letter);
 
-    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id,
-                                flush_partition_blockdev);
+    NTSTATUS status = fs->Mount(bdev, mount_point, !read_write, instance_id);
     if (!NT_SUCCESS(status)) {
         destroy_partition_blockdev(bdev);
-        if (status == EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED)
-            return "ERROR Linux orphan recovery is required. Boot Linux, "
-                   "mount this filesystem, shut Linux down cleanly, then "
-                   "retry read-write. Read-only mounting is available.";
+        if (status == EXT4W_STATUS_RECOVERY_REQUIRED)
+            return "ERROR Check the unmounted filesystem in Linux before "
+                   "retrying read-write. Read-only mounting is available.";
         if (status == EXT4W_STATUS_UNSUPPORTED_RW_FEATURE)
             return "ERROR This filesystem uses a feature that this build "
                    "cannot safely write. Mount it read-only instead.";
@@ -449,23 +445,25 @@ std::string MountManager::Unmount(wchar_t drive_letter)
     auto& entry = it->second;
     // Use try/catch: if the filesystem was already ejected by Windows,
     // the WinFsp handles may be invalid and Unmount could throw.
+    bool clean = false;
     try {
-        if (entry->fs)
-            entry->fs->Unmount();
+        clean = entry->fs && entry->fs->Unmount();
     } catch (...) {
-        dbg("Unmount: exception during fs->Unmount(), ignoring");
+        return "ERROR Filesystem shutdown failed; device retained.";
     }
     try {
         if (entry->bdev && entry->destroy_fn)
             entry->destroy_fn(entry->bdev);
     } catch (...) {
-        dbg("Unmount: exception during destroy_fn(), ignoring");
+        clean = false;
     }
 
     mounts_.erase(it);
     remove_drive_icon(drive_letter);
     NotifyTray();
 
+    if (!clean)
+        return "ERROR Unclean unmount; check the filesystem in Linux.";
     char msg[128];
     snprintf(msg, sizeof(msg), "OK Unmounted %c:",
              static_cast<char>(drive_letter));

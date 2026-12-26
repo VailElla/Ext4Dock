@@ -30,6 +30,6 @@ struct ext4_blockdev* create_partition_blockdev_from_handle(void* handle,
                                                             bool read_only);
 
 // Flush disk buffers for a raw partition block device.
-void flush_partition_blockdev(struct ext4_blockdev* bdev);
+int flush_partition_blockdev(struct ext4_blockdev* bdev);
 
 void destroy_partition_blockdev(struct ext4_blockdev* bdev);

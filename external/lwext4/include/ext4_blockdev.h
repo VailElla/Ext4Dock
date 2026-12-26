@@ -100,6 +100,9 @@ struct ext4_blockdev_iface {
 
 	/**@brief   User data pointer*/
 	void* p_user;
+
+	/** Optional durable write barrier. NULL for synchronous test devices. */
+	int (*flush)(struct ext4_blockdev *bdev);
 };
 
 /**@brief   Definition of the simple block device.*/
@@ -129,6 +132,12 @@ struct ext4_blockdev {
 	struct ext4_fs *fs;
 
 	void *journal;
+
+	/** First failed write or barrier; never report clean after it. */
+	int write_error;
+
+	/** Committed journal blocks exist that have not yet hit stable storage. */
+	bool journal_unsynced;
 };
 
 /**@brief   Static initialization of the block device.*/
@@ -156,6 +165,7 @@ struct ext4_blockdev {
  * @param   bdev block device descriptor
  * @return  standard error code*/
 int ext4_block_init(struct ext4_blockdev *bdev);
+int ext4_block_sync(struct ext4_blockdev *bdev);
 
 /**@brief   Binds a bcache to block device.
  * @param   bdev block device descriptor

@@ -178,7 +178,7 @@ static int ext4_dir_iterator_set(struct ext4_dir_iter *it,
 
 	/* Ensure that the whole entry does not overflow the block */
 	uint16_t length = ext4_dir_en_get_entry_len(en);
-	if (off_in_block + length > block_size)
+	if (length < 8 || (length & 3) || off_in_block + length > block_size)
 		return EIO;
 
 	/* Ensure the name length is not too large */
@@ -354,17 +354,8 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
 		r = ext4_dir_dx_add_entry(parent, child, name, name_len);
 
-		/* Check if index is not corrupted */
-		if (r != EXT4_ERR_BAD_DX_DIR) {
-			if (r != EOK)
-				return r;
-
-			return EOK;
-		}
-
-		/* Needed to clear dir index flag if corrupted */
-		ext4_inode_clear_flag(parent->inode, EXT4_INODE_FLAG_INDEX);
-		parent->dirty = true;
+		/* Do not silently de-index a damaged directory (even on lookup). */
+		return r == EXT4_ERR_BAD_DX_DIR ? EIO : r;
 	}
 #endif
 
@@ -394,11 +385,17 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 				 "Block: %" PRIu32"\n",
 				 parent->index,
 				 iblock);
+			ext4_block_set(fs->bdev, &block);
+			return EIO;
 		}
 
 		/* If adding is successful, function can finish */
 		r = ext4_dir_try_insert_entry(sb, parent, &block, child,
 						name, name_len);
+		if (r != EOK && r != ENOSPC) {
+			ext4_block_set(fs->bdev, &block);
+			return r;
+		}
 		if (r == EOK)
 			success = true;
 
@@ -462,17 +459,8 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
 		r = ext4_dir_dx_find_entry(result, parent, name_len, name);
-		/* Check if index is not corrupted */
-		if (r != EXT4_ERR_BAD_DX_DIR) {
-			if (r != EOK)
-				return r;
-
-			return EOK;
-		}
-
-		/* Needed to clear dir index flag if corrupted */
-		ext4_inode_clear_flag(parent->inode, EXT4_INODE_FLAG_INDEX);
-		parent->dirty = true;
+		/* Do not silently de-index a damaged directory (even on lookup). */
+		return r == EXT4_ERR_BAD_DX_DIR ? EIO : r;
 	}
 #endif
 
@@ -504,6 +492,8 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 				 "Block: %" PRIu32"\n",
 				 parent->index,
 				 iblock);
+			ext4_block_set(parent->fs->bdev, &b);
+			return EIO;
 		}
 
 		/* Try to find entry in block */
@@ -517,9 +507,11 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 
 		/* Entry not found - put block and continue to the next block */
 
-		r = ext4_block_set(parent->fs->bdev, &b);
-		if (r != EOK)
+		int put_rc = ext4_block_set(parent->fs->bdev, &b);
+		if (r != ENOENT)
 			return r;
+		if (put_rc != EOK)
+			return put_rc;
 	}
 
 	return ENOENT;
@@ -581,7 +573,7 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 		if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 			usable_size -= sizeof(struct ext4_dir_entry_tail);
 		uint16_t del_len = ext4_dir_en_get_entry_len(result.dentry);
-		while (del_len < usable_size) {
+		while (del_len + 8 <= usable_size) {
 			struct ext4_dir_en *next_de =
 				(void *)(result.block.data + del_len);
 			uint16_t next_len = ext4_dir_en_get_entry_len(next_de);
@@ -601,6 +593,18 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 	ext4_trans_set_block_dirty(result.block.buf);
 
 	return ext4_dir_destroy_result(parent, &result);
+}
+
+/* Both lookup and insertion must validate the entire record, including
+ * the name, before using a length for pointer arithmetic or comparison. */
+static bool ext4_dir_record_valid(struct ext4_sblock *sb, struct ext4_dir_en *de,
+				  size_t remaining)
+{
+	if (remaining < 8)
+		return false;
+	uint16_t len = ext4_dir_en_get_entry_len(de);
+	return len >= 8 && !(len & 3) && len <= remaining &&
+		(!ext4_dir_en_get_inode(de) || ext4_dir_en_get_name_len(sb, de) <= len - 8);
 }
 
 int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
@@ -624,7 +628,9 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 	 * Walk through the block and check for invalid entries
 	 * or entries with free space for new entry
 	 */
-	while (start < stop) {
+	while ((uint8_t *)start < (uint8_t *)stop) {
+		if (!ext4_dir_record_valid(sb, start, (uint8_t *)stop - (uint8_t *)start))
+			return EIO;
 		uint32_t inode = ext4_dir_en_get_inode(start);
 		uint16_t rec_len = ext4_dir_en_get_entry_len(start);
 		uint8_t itype = ext4_dir_en_get_inode_type(sb, start);
@@ -689,9 +695,8 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 
 	/* Walk through the block and check entries */
 	while ((uint8_t *)de < addr_limit) {
-		/* Termination condition */
-		if ((uint8_t *)de + name_len > addr_limit)
-			break;
+		if (!ext4_dir_record_valid(sb, de, addr_limit - (uint8_t *)de))
+			return EIO;
 
 		/* Valid entry - check it */
 		if (ext4_dir_en_get_inode(de) != 0) {
@@ -707,10 +712,6 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 		}
 
 		uint16_t de_len = ext4_dir_en_get_entry_len(de);
-
-		/* Corrupted entry */
-		if (de_len == 0)
-			return EINVAL;
 
 		/* Jump to next entry */
 		de = (struct ext4_dir_en *)((uint8_t *)de + de_len);

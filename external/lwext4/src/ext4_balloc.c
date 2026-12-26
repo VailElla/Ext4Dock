@@ -181,6 +181,9 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
 			bg_ref.index);
+		ext4_block_set(bg_ref.fs->bdev, &bitmap_block);
+		ext4_fs_put_block_group_ref(&bg_ref);
+		return EIO;
 	}
 
 	/* Modify bitmap */
@@ -282,6 +285,9 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 				DBG_WARN "Bitmap checksum failed."
 				"Group: %" PRIu32"\n",
 				bg_ref.index);
+			ext4_block_set(bg_ref.fs->bdev, &blk);
+			ext4_fs_put_block_group_ref(&bg_ref);
+			return EIO;
 		}
 		uint32_t free_cnt;
 		free_cnt = ext4_sb_get_block_size(sb) * 8 - idx_in_bg_first;
@@ -409,6 +415,9 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
 			bg_ref.index);
+		ext4_block_set(bg_ref.fs->bdev, &b);
+		ext4_fs_put_block_group_ref(&bg_ref);
+		return EIO;
 	}
 
 	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
@@ -513,6 +522,9 @@ goal_failed:
 				DBG_WARN "Bitmap checksum failed."
 				"Group: %" PRIu32"\n",
 				bg_ref.index);
+			ext4_block_set(bg_ref.fs->bdev, &b);
+			ext4_fs_put_block_group_ref(&bg_ref);
+			return EIO;
 		}
 
 		/* Compute indexes */
@@ -623,6 +635,9 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
 			bg_ref.index);
+		ext4_block_set(bg_ref.fs->bdev, &b);
+		ext4_fs_put_block_group_ref(&bg_ref);
+		return EIO;
 	}
 
 	/* Check if block is free */

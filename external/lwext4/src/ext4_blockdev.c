@@ -78,11 +78,26 @@ static int ext4_bdif_bread(struct ext4_blockdev *bdev, void *buf,
 static int ext4_bdif_bwrite(struct ext4_blockdev *bdev, const void *buf,
 			    uint64_t blk_id, uint32_t blk_cnt)
 {
+	if (bdev->write_error)
+		return bdev->write_error;
+	if (bdev->fs && bdev->fs->read_only)
+		return EROFS;
 	ext4_bdif_lock(bdev);
 	int r = bdev->bdif->bwrite(bdev, buf, blk_id, blk_cnt);
 	bdev->bdif->bwrite_ctr++;
+	if (r != EOK)
+		bdev->write_error = r;
 	ext4_bdif_unlock(bdev);
 	return r;
+}
+
+int ext4_block_sync(struct ext4_blockdev *bdev)
+{
+	if (!bdev->write_error && bdev->bdif->flush)
+		bdev->write_error = bdev->bdif->flush(bdev);
+	if (bdev->write_error == EOK)
+		bdev->journal_unsynced = false;
+	return bdev->write_error;
 }
 
 int ext4_block_init(struct ext4_blockdev *bdev)
@@ -105,6 +120,8 @@ int ext4_block_init(struct ext4_blockdev *bdev)
 	if (rc != EOK)
 		return rc;
 
+	bdev->write_error = EOK;
+	bdev->journal_unsynced = false;
 	bdev->bdif->ph_refctr = 1;
 	return EOK;
 }
@@ -148,6 +165,15 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 
 	if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 	    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
+		if (buf->end_write && bdev->journal_unsynced) {
+			r = ext4_block_sync(bdev);
+			if (r != EOK) {
+				bc->dont_shake = true;
+				buf->end_write(bc, buf, r, buf->end_write_arg);
+				bc->dont_shake = false;
+				return r;
+			}
+		}
 		r = ext4_blocks_set_direct(bdev, buf->data, buf->lba, 1);
 		if (r) {
 			if (buf->end_write) {
@@ -286,6 +312,11 @@ int ext4_blocks_get_direct(struct ext4_blockdev *bdev, void *buf, uint64_t lba,
 
 	ext4_assert(bdev && buf);
 
+	if (!bdev->lg_bsize || !bdev->bdif->ph_bsize ||
+	    lba > bdev->lg_bcnt || cnt > bdev->lg_bcnt - lba ||
+	    bdev->part_offset > UINT64_MAX - bdev->part_size ||
+	    (uint64_t)(bdev->lg_bsize / bdev->bdif->ph_bsize) * cnt > UINT32_MAX)
+		return EINVAL;
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
 
@@ -300,6 +331,11 @@ int ext4_blocks_set_direct(struct ext4_blockdev *bdev, const void *buf,
 
 	ext4_assert(bdev && buf);
 
+	if (!bdev->lg_bsize || !bdev->bdif->ph_bsize ||
+	    lba > bdev->lg_bcnt || cnt > bdev->lg_bcnt - lba ||
+	    bdev->part_offset > UINT64_MAX - bdev->part_size ||
+	    (uint64_t)(bdev->lg_bsize / bdev->bdif->ph_bsize) * cnt > UINT32_MAX)
+		return EINVAL;
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
 
@@ -321,7 +357,8 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 	if (!bdev->bdif->ph_refctr)
 		return EIO;
 
-	if (off + len > bdev->part_size)
+	if (off > bdev->part_size || len > bdev->part_size - off ||
+	    bdev->part_offset > UINT64_MAX - bdev->part_size)
 		return EINVAL; /*Ups. Out of range operation*/
 
 	block_idx = ((off + bdev->part_offset) / bdev->bdif->ph_bsize);
@@ -391,7 +428,8 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 	if (!bdev->bdif->ph_refctr)
 		return EIO;
 
-	if (off + len > bdev->part_size)
+	if (off > bdev->part_size || len > bdev->part_size - off ||
+	    bdev->part_offset > UINT64_MAX - bdev->part_size)
 		return EINVAL; /*Ups. Out of range operation*/
 
 	block_idx = ((off + bdev->part_offset) / bdev->bdif->ph_bsize);
@@ -443,6 +481,8 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 
 int ext4_block_cache_flush(struct ext4_blockdev *bdev)
 {
+	if (bdev->write_error)
+		return bdev->write_error;
 	while (!TAILQ_EMPTY(&bdev->bc->dirty_list)) {
 		int r;
 		struct ext4_buf *buf = TAILQ_FIRST(&bdev->bc->dirty_list);
@@ -450,6 +490,8 @@ int ext4_block_cache_flush(struct ext4_blockdev *bdev)
 		r = ext4_block_flush_buf(bdev, buf);
 		if (r != EOK)
 			return r;
+		if (bdev->write_error)
+			return bdev->write_error;
 
 	}
 	return EOK;

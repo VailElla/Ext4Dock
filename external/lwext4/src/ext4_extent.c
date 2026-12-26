@@ -747,7 +747,8 @@ static int ext4_ext_check(struct ext4_inode_ref *inode_ref,
 		error_msg = "unexpected eh_depth";
 		goto corrupted;
 	}
-	if (eh->max_entries_count == 0) {
+	if (eh->max_entries_count == 0 ||
+	    EXT4_EXTENT_TAIL_OFFSET(eh) > ext4_sb_get_block_size(sb) - sizeof(*tail)) {
 		error_msg = "invalid eh_max";
 		goto corrupted;
 	}
@@ -764,6 +765,7 @@ static int ext4_ext_check(struct ext4_inode_ref *inode_ref,
 				 DBG_WARN "Extent block checksum failed."
 					  "Blocknr: %" PRIu64 "\n",
 				 pblk);
+			return EIO;
 		}
 	}
 

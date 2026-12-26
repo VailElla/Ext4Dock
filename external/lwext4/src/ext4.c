@@ -362,6 +362,37 @@ static int ext4_unlink(struct ext4_mountpoint *mp,
 
 /****************************************************************************/
 
+/* Check the same open device that will be written. No journal replay,
+ * orphan cleanup, lazy bitmap initialization or superblock updates here. */
+static int ext4_check_rw(struct ext4_mountpoint *mp)
+{
+	struct ext4_sblock *sb = &mp->fs.sb;
+	if (ext4_get16(sb, state) != EXT4_SUPERBLOCK_STATE_VALID_FS ||
+	    ext4_get32(sb, last_orphan) ||
+	    ext4_sb_feature_incom(sb, EXT4_FINCOM_RECOVER) ||
+	    ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_ORPHAN_PRESENT))
+		return EXT4_ERR_RECOVERY_REQUIRED;
+
+	if ((ext4_get32(sb, features_read_only) & ~CONFIG_SUPPORTED_FRO_COM) ||
+	    ext4_sb_feature_incom(sb, EXT4_FINCOM_MMP) ||
+	    ext4_sb_get_block_size(sb) >= 65536)
+		return ENOTSUP;
+
+	if (ext4_sb_feature_com(sb, EXT4_FCOM_HAS_JOURNAL)) {
+#if CONFIG_JOURNALING_ENABLE
+		int rc = jbd_get_fs(&mp->fs, &mp->jbd_fs);
+		if (rc != EOK)
+			return rc;
+		bool pending = mp->jbd_fs.sb.start || mp->jbd_fs.sb.error_val;
+		rc = jbd_put_fs(&mp->jbd_fs);
+		return pending ? EXT4_ERR_RECOVERY_REQUIRED : rc;
+#else
+		return ENOTSUP;
+#endif
+	}
+	return EOK;
+}
+
 int ext4_mount(const char *dev_name, const char *mount_point,
 	       bool read_only)
 {
@@ -375,7 +406,7 @@ int ext4_mount(const char *dev_name, const char *mount_point,
 
 	size_t mp_len = strlen(mount_point);
 
-	if (mp_len > CONFIG_EXT4_MAX_MP_NAME)
+	if (!mp_len || mp_len > CONFIG_EXT4_MAX_MP_NAME)
 		return EINVAL;
 
 	if (mount_point[mp_len - 1] != '/')
@@ -393,13 +424,12 @@ int ext4_mount(const char *dev_name, const char *mount_point,
 
 	for (size_t i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; ++i) {
 		if (!s_mp[i].mounted) {
-			strcpy(s_mp[i].name, mount_point);
-			mp = &s_mp[i];
-			break;
+			if (!mp)
+				mp = &s_mp[i];
+			continue;
 		}
-
-		if (!strcmp(s_mp[i].name, mount_point))
-			return EOK;
+		if (!strcmp(s_mp[i].name, mount_point) || s_mp[i].fs.bdev == bd)
+			return EEXIST;
 	}
 
 	if (!mp)
@@ -409,7 +439,9 @@ int ext4_mount(const char *dev_name, const char *mount_point,
 	if (r != EOK)
 		return r;
 
-	r = ext4_fs_init(&mp->fs, bd, read_only);
+	memset(mp, 0, sizeof(*mp));
+	strcpy(mp->name, mount_point);
+	r = ext4_fs_init(&mp->fs, bd, true);
 	if (r != EOK) {
 		ext4_block_fini(bd);
 		return r;
@@ -438,6 +470,19 @@ int ext4_mount(const char *dev_name, const char *mount_point,
 	}
 
 	bd->fs = &mp->fs;
+	if (!read_only) {
+		r = ext4_check_rw(mp);
+		if (r == EOK)
+			r = ext4_fs_start_writes(&mp->fs);
+		if (r != EOK) {
+			ext4_bcache_cleanup(bc);
+			ext4_bcache_fini_dynamic(bc);
+			bd->bc = NULL;
+			bd->fs = NULL;
+			ext4_block_fini(bd);
+			return r;
+		}
+	}
 	mp->mounted = 1;
 	return r;
 }
@@ -450,7 +495,7 @@ int ext4_umount(const char *mount_point)
 	struct ext4_mountpoint *mp = 0;
 
 	for (i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; ++i) {
-		if (!strcmp(s_mp[i].name, mount_point)) {
+		if (s_mp[i].mounted && !strcmp(s_mp[i].name, mount_point)) {
 			mp = &s_mp[i];
 			break;
 		}
@@ -459,19 +504,29 @@ int ext4_umount(const char *mount_point)
 	if (!mp)
 		return ENODEV;
 
-	r = ext4_fs_fini(&mp->fs);
-	if (r != EOK)
-		goto Finish;
-
+	struct ext4_blockdev *bd = mp->fs.bdev;
+	/* Never publish a clean superblock before the cache and journal. */
+	r = ext4_block_cache_flush(bd);
+	if (mp->fs.jbd_journal) {
+		int stop = ext4_journal_stop(mount_point);
+		if (r == EOK)
+			r = stop;
+	}
 	mp->mounted = 0;
-
-	ext4_bcache_cleanup(mp->fs.bdev->bc);
-	ext4_bcache_fini_dynamic(mp->fs.bdev->bc);
-
-	r = ext4_block_fini(mp->fs.bdev);
-Finish:
-	mp->fs.bdev->fs = NULL;
-	return r;
+	ext4_bcache_cleanup(bd->bc);
+	ext4_bcache_fini_dynamic(bd->bc);
+	bd->bc = NULL;
+	if (r == EOK && !mp->fs.read_only)
+		r = ext4_block_sync(bd);
+	if (r == EOK)
+		r = ext4_fs_fini(&mp->fs);
+	if (r == EOK && !mp->fs.read_only)
+		r = ext4_block_sync(bd);
+	bd->fs = NULL;
+	bd->journal = NULL;
+	bd->cache_write_back = 0;
+	int close_rc = ext4_block_fini(bd);
+	return r == EOK ? close_rc : r;
 }
 
 static struct ext4_mountpoint *ext4_get_mount(const char *path)
@@ -533,6 +588,8 @@ static int __ext4_journal_stop(const char *mount_point)
 
 	if (ext4_sb_feature_com(&mp->fs.sb,
 				EXT4_FCOM_HAS_JOURNAL)) {
+		if (!mp->fs.jbd_journal)
+			return EINVAL;
 		r = jbd_journal_stop(&mp->jbd_journal);
 		if (r != EOK) {
 			mp->jbd_fs.dirty = false;
@@ -565,52 +622,12 @@ static int __ext4_recover(const char *mount_point)
 	if (!mp)
 		return ENOENT;
 
-	EXT4_MP_LOCK(mp);
-	if (ext4_sb_feature_com(&mp->fs.sb, EXT4_FCOM_HAS_JOURNAL)) {
-		struct jbd_fs *jbd_fs = ext4_calloc(1, sizeof(struct jbd_fs));
-		if (!jbd_fs) {
-			 r = ENOMEM;
-			 goto Finish;
-		}
-
-		r = jbd_get_fs(&mp->fs, jbd_fs);
-		if (r != EOK) {
-			ext4_free(jbd_fs);
-			goto Finish;
-		}
-
-		r = jbd_recover(jbd_fs);
-		jbd_put_fs(jbd_fs);
-		ext4_free(jbd_fs);
-	}
-	if (r == EOK && !mp->fs.read_only) {
-		uint32_t bgid;
-		uint64_t free_blocks_count = 0;
-		uint32_t free_inodes_count = 0;
-		struct ext4_block_group_ref bg_ref;
-
-		/* Update superblock's stats */
-		for (bgid = 0;bgid < ext4_block_group_cnt(&mp->fs.sb);bgid++) {
-			r = ext4_fs_get_block_group_ref(&mp->fs, bgid, &bg_ref);
-			if (r != EOK)
-				goto Finish;
-
-			free_blocks_count +=
-				ext4_bg_get_free_blocks_count(bg_ref.block_group,
-						&mp->fs.sb);
-			free_inodes_count +=
-				ext4_bg_get_free_inodes_count(bg_ref.block_group,
-						&mp->fs.sb);
-
-			ext4_fs_put_block_group_ref(&bg_ref);
-		}
-		ext4_sb_set_free_blocks_cnt(&mp->fs.sb, free_blocks_count);
-		ext4_set32(&mp->fs.sb, free_inodes_count, free_inodes_count);
-		/* We don't need to save the superblock stats immediately. */
-	}
-
-Finish:
-	EXT4_MP_UNLOCK(mp);
+	if (mp->fs.read_only)
+		return EROFS;
+	/* RW admission already required a clean, empty journal. Do not walk
+	 * every block group and initialize lazy bitmaps outside a transaction. */
+	if (ext4_sb_feature_com(&mp->fs.sb, EXT4_FCOM_HAS_JOURNAL))
+		r = mp->fs.jbd_journal ? EINVAL : EOK;
 	return r;
 }
 
@@ -619,6 +636,8 @@ static int __ext4_trans_start(struct ext4_mountpoint *mp)
 {
 	int r = EOK;
 
+	if (mp->fs.bdev->write_error)
+		return mp->fs.bdev->write_error;
 	if (mp->fs.jbd_journal && !mp->fs.curr_trans) {
 		struct jbd_journal *journal = mp->fs.jbd_journal;
 		struct jbd_trans *trans;
@@ -643,6 +662,10 @@ static int __ext4_trans_stop(struct ext4_mountpoint *mp)
 		struct jbd_trans *trans = mp->fs.curr_trans;
 		r = jbd_journal_commit_trans(journal, trans);
 		mp->fs.curr_trans = NULL;
+		if (r != EOK)
+			mp->fs.bdev->write_error = r;
+		else
+			r = mp->fs.bdev->write_error;
 	}
 	return r;
 }
@@ -761,7 +784,7 @@ static int ext4_path_check(const char *path, bool *is_goal)
 {
 	int i;
 
-	for (i = 0; i < EXT4_DIRECTORY_FILENAME_LEN; ++i) {
+	for (i = 0; i <= EXT4_DIRECTORY_FILENAME_LEN; ++i) {
 
 		if (path[i] == '/') {
 			*is_goal = false;
@@ -774,6 +797,7 @@ static int ext4_path_check(const char *path, bool *is_goal)
 		}
 	}
 
+	*is_goal = false;
 	return 0;
 }
 
@@ -832,8 +856,11 @@ static int ext4_trunc_inode(struct ext4_mountpoint *mp,
 
 	inode_size = ext4_inode_get_size(&fs->sb, inode_ref.inode);
 	ext4_fs_put_inode_ref(&inode_ref);
-	if (has_trans)
-		ext4_trans_stop(mp);
+	if (has_trans) {
+		r = ext4_trans_stop(mp);
+		if (r != EOK)
+			return r;
+	}
 
 	while (inode_size > new_size + CONFIG_MAX_TRUNCATE_SIZE) {
 
@@ -854,8 +881,11 @@ static int ext4_trunc_inode(struct ext4_mountpoint *mp,
 		if (r != EOK) {
 			ext4_trans_abort(mp);
 			goto Finish;
-		} else
-			ext4_trans_stop(mp);
+		} else {
+			r = ext4_trans_stop(mp);
+			if (r != EOK)
+				return r;
+		}
 	}
 
 	if (inode_size > new_size) {
@@ -877,7 +907,7 @@ static int ext4_trunc_inode(struct ext4_mountpoint *mp,
 		if (r != EOK)
 			ext4_trans_abort(mp);
 		else
-			ext4_trans_stop(mp);
+			r = ext4_trans_stop(mp);
 
 	}
 
@@ -1103,7 +1133,7 @@ static int ext4_generic_open(ext4_file *f, const char *path, const char *flags,
 
 	if (iflags & O_CREAT) {
 		if (r == EOK)
-			ext4_trans_stop(mp);
+			r = ext4_trans_stop(mp);
 		else
 			ext4_trans_abort(mp);
 	}
@@ -1301,7 +1331,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	EXT4_MP_UNLOCK(mp);
 	return r;
@@ -1369,7 +1399,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	EXT4_MP_UNLOCK(mp);
 	return r;
@@ -1667,7 +1697,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	EXT4_MP_UNLOCK(mp);
 	return r;
@@ -1712,7 +1742,7 @@ int ext4_fopen2(ext4_file *file, const char *path, int flags)
 
 	if (flags & O_CREAT) {
 		if (r == EOK)
-			ext4_trans_stop(mp);
+			r = ext4_trans_stop(mp);
 		else
 			ext4_trans_abort(mp);
 	}
@@ -1810,7 +1840,7 @@ int ext4_ftruncate(ext4_file *f, uint64_t size)
 	if (r != EOK)
 		ext4_trans_abort(f->mp);
 	else
-		ext4_trans_stop(f->mp);
+		r = ext4_trans_stop(f->mp);
 
 	EXT4_MP_UNLOCK(f->mp);
 	return r;
@@ -2254,7 +2284,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(file->mp);
 	else
-		ext4_trans_stop(file->mp);
+		r = ext4_trans_stop(file->mp);
 
 	EXT4_MP_UNLOCK(file->mp);
 	return r;
@@ -2329,7 +2359,7 @@ static int ext4_trans_put_inode_ref(struct ext4_mountpoint *mp,
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	return r;
 }
@@ -2945,7 +2975,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	ext4_block_cache_write_back(mp->fs.bdev, 0);
 	EXT4_MP_UNLOCK(mp);
@@ -3056,7 +3086,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	ext4_block_cache_write_back(mp->fs.bdev, 0);
 	EXT4_MP_UNLOCK(mp);
@@ -3110,7 +3140,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	EXT4_MP_UNLOCK(mp);
 	return r;
@@ -3283,7 +3313,7 @@ Finish:
 	if (r != EOK)
 		ext4_trans_abort(mp);
 	else
-		ext4_trans_stop(mp);
+		r = ext4_trans_stop(mp);
 
 	EXT4_MP_UNLOCK(mp);
 	return r;
@@ -3452,7 +3482,7 @@ End:
 			if (r != EOK)
 				ext4_trans_abort(mp);
 			else
-				ext4_trans_stop(mp);
+				r = ext4_trans_stop(mp);
 		}
 
 		if (dir_end) {
@@ -3525,7 +3555,7 @@ End:
 		if (r != EOK)
 			ext4_trans_abort(mp);
 		else
-			ext4_trans_stop(mp);
+			r = ext4_trans_stop(mp);
 	}
 
 	ext4_block_cache_write_back(mp->fs.bdev, 0);

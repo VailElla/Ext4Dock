@@ -274,10 +274,7 @@ ext4_dir_dx_get_climit(struct ext4_inode_ref *inode_ref,
 	return (struct ext4_dir_idx_climit *)(((char *)dirent) + count_offset);
 }
 
-/*
- * BIG FAT NOTES:
- *       Currently we do not verify the checksum of HTree node.
- */
+/* Check dimensions before the checksum reads any on-disk entries. */
 static bool ext4_dir_dx_csum_verify(struct ext4_inode_ref *inode_ref,
 				    struct ext4_dir_en *de)
 {
@@ -290,15 +287,15 @@ static bool ext4_dir_dx_csum_verify(struct ext4_inode_ref *inode_ref,
 		climit = ext4_dir_dx_get_climit(inode_ref, de, &coff);
 		if (!climit) {
 			/* Directory seems corrupted. */
-			return true;
+			return false;
 		}
 		struct ext4_dir_idx_tail *t;
 		limit = ext4_dir_dx_climit_get_limit(climit);
 		cnt = ext4_dir_dx_climit_get_count(climit);
-		if (coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
+		if (!cnt || cnt > limit || coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
 		    (block_size - sizeof(struct ext4_dir_idx_tail))) {
 			/* There is no space to hold the checksum */
-			return true;
+			return false;
 		}
 		t = (void *)(((struct ext4_dir_idx_entry *)climit) + limit);
 
@@ -328,7 +325,7 @@ static void ext4_dir_set_dx_csum(struct ext4_inode_ref *inode_ref,
 		struct ext4_dir_idx_tail *t;
 		limit = ext4_dir_dx_climit_get_limit(climit);
 		count = ext4_dir_dx_climit_get_count(climit);
-		if (coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
+		if (!count || count > limit || coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
 		   (block_size - sizeof(struct ext4_dir_idx_tail))) {
 			/* There is no space to hold the checksum */
 			return;
@@ -649,6 +646,9 @@ static int ext4_dir_dx_get_leaf(struct ext4_hash_info *hinfo,
 					"Block: %" PRIu32"\n",
 					inode_ref->index,
 					n_blk);
+			ext4_block_set(inode_ref->fs->bdev, &next_blk);
+			r = EIO;
+			goto errout;
 		}
 
 		cur_blk = next_blk;
@@ -723,6 +723,8 @@ static int ext4_dir_dx_next_block(struct ext4_inode_ref *inode_ref,
 					"Block: %" PRIu32"\n",
 					inode_ref->index,
 					blk);
+			ext4_block_set(inode_ref->fs->bdev, &b);
+			return EIO;
 		}
 
 		p++;
@@ -768,6 +770,8 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 			 "Block: %" PRIu32"\n",
 			 inode_ref->index,
 			 (uint32_t)0);
+		ext4_block_set(fs->bdev, &root_block);
+		return EIO;
 	}
 
 	/* Initialize hash info (compute hash value) */
@@ -814,6 +818,9 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 				 "Block: %" PRIu32"\n",
 				 inode_ref->index,
 				 leaf_blk_idx);
+			ext4_block_set(fs->bdev, &b);
+			rc = EIO;
+			goto cleanup;
 		}
 
 		/* Linear search inside block */
@@ -829,8 +836,10 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 
 		/* Not found, leave untouched */
 		rc2 = ext4_block_set(fs->bdev, &b);
-		if (rc2 != EOK)
+		if (rc2 != EOK) {
+			rc = rc2;
 			goto cleanup;
+		}
 
 		if (rc != ENOENT)
 			goto cleanup;
@@ -838,7 +847,7 @@ int ext4_dir_dx_find_entry(struct ext4_dir_search_result *result,
 		/* check if the next block could be checked */
 		rc = ext4_dir_dx_next_block(inode_ref, hinfo.hash, dx_block,
 					    &dx_blocks[0]);
-		if (rc < 0)
+		if (rc != EOK && rc != ENOENT)
 			goto cleanup;
 	} while (rc == ENOENT);
 
@@ -939,7 +948,8 @@ static int ext4_dir_dx_compact_block(struct ext4_inode_ref *inode_ref,
 	while (scan_off < usable_size) {
 		struct ext4_dir_en *de = (void *)(data_block->data + scan_off);
 		uint16_t elen = ext4_dir_en_get_entry_len(de);
-		if (elen < 8 || scan_off + elen > usable_size) {
+		if (elen < 8 || (elen & 3) || scan_off + elen > usable_size ||
+		    (ext4_dir_en_get_inode(de) && ext4_dir_en_get_name_len(sb, de) > elen - 8)) {
 			ext4_free(entry_buffer);
 			return EIO;
 		}
@@ -1041,8 +1051,9 @@ static int ext4_dir_dx_split_data(struct ext4_inode_ref *inode_ref,
 	uint8_t *entry_buffer_ptr = entry_buffer;
 	while ((void *)de < (void *)(old_data_block->data + usable_size)) {
 		size_t elen = ext4_dir_en_get_entry_len(de);
-		if (elen < 8 ||
-		    (uint8_t *)de + elen > old_data_block->data + usable_size) {
+		if (elen < 8 || (elen & 3) ||
+		    elen > (size_t)(old_data_block->data + usable_size - (uint8_t *)de) ||
+		    (ext4_dir_en_get_inode(de) && ext4_dir_en_get_name_len(sb, de) > elen - 8)) {
 			ext4_free(sort);
 			ext4_free(entry_buffer);
 			return EIO;
@@ -1381,6 +1392,8 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 			 "Block: %" PRIu32"\n",
 			 parent->index,
 			 (uint32_t)0);
+		ext4_block_set(fs->bdev, &root_blk);
+		return EIO;
 	}
 
 	/* Initialize hinfo structure (mainly compute hash) */
@@ -1412,14 +1425,6 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 	if (r != EOK)
 		goto release_index;
 
-	/*
-	 * Check if there is needed to split index node
-	 * (and recursively also parent nodes)
-	 */
-	r = ext4_dir_dx_split_index(parent, dx_blks, dx_blk, &dx_blk);
-	if (r != EOK)
-		goto release_index;
-
 	r = ext4_trans_block_get(fs->bdev, &target_block, leaf_block_addr);
 	if (r != EOK)
 		goto release_index;
@@ -1431,12 +1436,14 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 				"Block: %" PRIu32"\n",
 				parent->index,
 				leaf_block_idx);
+		r = EIO;
+		goto release_target_index;
 	}
 
 	/* Check if insert operation passed */
 	r = ext4_dir_try_insert_entry(&fs->sb, parent, &target_block, child,
 					name, name_len);
-	if (r == EOK)
+	if (r != ENOSPC)
 		goto release_target_index;
 
 	/*
@@ -1457,9 +1464,14 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 	if (compacted_fits) {
 		r = ext4_dir_try_insert_entry(&fs->sb, parent, &target_block,
 					      child, name, name_len);
-		if (r == EOK)
+		if (r != ENOSPC)
 			goto release_target_index;
 	}
+
+	/* Grow the index only after the validated leaf really needs splitting. */
+	r = ext4_dir_dx_split_index(parent, dx_blks, dx_blk, &dx_blk);
+	if (r != EOK)
+		goto release_target_index;
 
 	/* Split entries to two blocks (includes sorting by hash value) */
 	struct ext4_block new_block = EXT4_BLOCK_ZERO();
@@ -1537,6 +1549,8 @@ int ext4_dir_dx_reset_parent_inode(struct ext4_inode_ref *dir,
 			 "Block: %" PRIu32"\n",
 			 dir->index,
 			 (uint32_t)0);
+		ext4_block_set(dir->fs->bdev, &block);
+		return EIO;
 	}
 
 	/* Initialize pointers to data structures */

@@ -36,7 +36,7 @@ extern "C" {
 // Ext4Dock-specific mount failures. These distinguish a filesystem that
 // needs Linux recovery from a filesystem whose features are only safe to
 // expose read-only through the bundled lwext4 engine.
-constexpr NTSTATUS EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED =
+constexpr NTSTATUS EXT4W_STATUS_RECOVERY_REQUIRED =
     static_cast<NTSTATUS>(0xC0E40001u);
 constexpr NTSTATUS EXT4W_STATUS_UNSUPPORTED_RW_FEATURE =
     static_cast<NTSTATUS>(0xC0E40002u);
@@ -51,15 +51,12 @@ struct Ext4FileContext {
 
 class Ext4FileSystem {
 public:
-    using FlushFn = void (*)(struct ext4_blockdev*);
-
     Ext4FileSystem();
     ~Ext4FileSystem();
 
     NTSTATUS Mount(struct ext4_blockdev* bdev, const wchar_t* mount_point,
-                   bool read_only, char instance_id = 'A',
-                   FlushFn flush_fn = nullptr);
-    void Unmount();
+                   bool read_only, char instance_id = 'A');
+    bool Unmount();
 
 private:
     static NTSTATUS NTAPI OnGetVolumeInfo(FSP_FILE_SYSTEM* FileSystem,
@@ -149,7 +146,6 @@ private:
     FSP_FILE_SYSTEM* fs_ = nullptr;
     FSP_FILE_SYSTEM_INTERFACE iface_ = {};
     struct ext4_blockdev* bdev_ = nullptr;
-    FlushFn flush_fn_ = nullptr;
     bool read_only_ = true;
     std::unordered_set<Ext4FileContext*> valid_contexts_;
 

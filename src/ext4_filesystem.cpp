@@ -138,6 +138,7 @@ NTSTATUS Ext4FileSystem::ErrnoToNtStatus(int rc)
 {
     switch (rc) {
     case EOK:       return STATUS_SUCCESS;
+    case EIO:       return STATUS_IO_DEVICE_ERROR;
     case ENOENT:    return STATUS_OBJECT_NAME_NOT_FOUND;
     case EEXIST:    return STATUS_OBJECT_NAME_COLLISION;
     case ENOTDIR:   return STATUS_NOT_A_DIRECTORY;
@@ -222,12 +223,11 @@ Ext4FileSystem::~Ext4FileSystem()
 }
 
 NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_point,
-                               bool read_only, char instance_id, FlushFn flush_fn)
+                               bool read_only, char instance_id)
 {
     std::unique_lock<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
 
     bdev_ = bdev;
-    flush_fn_ = flush_fn;
     read_only_ = read_only;
 
     device_name_ = std::string("ext4dev_") + instance_id;
@@ -240,119 +240,34 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     if (rc != EOK) {
         dbg("Mount: ext4_device_register failed rc=%d", rc);
         bdev_ = nullptr;
-        flush_fn_ = nullptr;
         return STATUS_UNSUCCESSFUL;
     }
 
-    // Probe read-write requests with a logical read-only mount first.
-    if (!read_only) {
-        dbg("Mount: probing superblock read-only before read-write mount");
-        rc = ext4_mount(device_name_.c_str(), mount_point_.c_str(), true);
-        if (rc != EOK) {
-            dbg("Mount: read-only probe mount failed rc=%d", rc);
-            ext4_device_unregister(device_name_.c_str());
-            bdev_ = nullptr;
-            flush_fn_ = nullptr;
-            return STATUS_UNSUCCESSFUL;
-        }
-
-        struct ext4_sblock* sb = nullptr;
-        rc = ext4_get_sblock(mount_point_.c_str(), &sb);
-        if (rc != EOK || !sb) {
-            dbg("Mount: superblock probe failed rc=%d", rc);
-            ext4_umount(mount_point_.c_str());
-            ext4_device_unregister(device_name_.c_str());
-            bdev_ = nullptr;
-            flush_fn_ = nullptr;
-            return STATUS_UNSUCCESSFUL;
-        }
-
-        uint32_t last_orphan = ext4_get32(sb, last_orphan);
-        uint32_t ro_features = ext4_get32(sb, features_read_only);
-        uint16_t state = ext4_get16(sb, state);
-        bool orphan_recovery_required =
-            last_orphan != 0 ||
-            (state & EXT4_SUPERBLOCK_STATE_ORPHAN_FS) != 0;
-
-        dbg("Mount: probe last_orphan=%u ro_features=0x%08X state=0x%04X",
-            last_orphan, ro_features, state);
-
-        if (!orphan_recovery_required &&
-            (ro_features & EXT4_FRO_COM_ORPHAN_PRESENT) != 0) {
-            bool orphan_file_empty = false;
-            int orphan_rc = ext4_orphan_file_check_empty(
-                mount_point_.c_str(), &orphan_file_empty);
-            dbg("Mount: orphan-file validation rc=%d empty=%d",
-                orphan_rc, (int)orphan_file_empty);
-
-            if (orphan_rc != EOK || !orphan_file_empty) {
-                orphan_recovery_required = true;
-            } else {
-                ro_features &= ~EXT4_FRO_COM_ORPHAN_PRESENT;
-                ext4_set32(sb, features_read_only, ro_features);
-                int clear_rc = ext4_sb_write(bdev_, sb);
-                if (clear_rc != EOK) {
-                    dbg("Mount: failed to clear verified-empty ORPHAN_PRESENT rc=%d",
-                        clear_rc);
-                    ext4_umount(mount_point_.c_str());
-                    ext4_device_unregister(device_name_.c_str());
-                    bdev_ = nullptr;
-                    flush_fn_ = nullptr;
-                    return STATUS_UNSUCCESSFUL;
-                }
-                dbg("Mount: verified orphan file is empty; cleared stale ORPHAN_PRESENT");
-            }
-        }
-
-        uint32_t unsupported_ro = ro_features & ~CONFIG_SUPPORTED_FRO_COM;
-
-        int probe_umount_rc = ext4_umount(mount_point_.c_str());
-        if (probe_umount_rc != EOK) {
-            dbg("Mount: read-only probe unmount failed rc=%d", probe_umount_rc);
-            ext4_device_unregister(device_name_.c_str());
-            bdev_ = nullptr;
-            flush_fn_ = nullptr;
-            return STATUS_UNSUCCESSFUL;
-        }
-
-        if (orphan_recovery_required) {
-            dbg("Mount: refusing read-write mount: Linux orphan recovery is required");
-            ext4_device_unregister(device_name_.c_str());
-            bdev_ = nullptr;
-            flush_fn_ = nullptr;
-            return EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED;
-        }
-
-        if (unsupported_ro != 0) {
-            dbg("Mount: refusing read-write mount: unsupported RO features 0x%08X",
-                unsupported_ro);
-            ext4_device_unregister(device_name_.c_str());
-            bdev_ = nullptr;
-            flush_fn_ = nullptr;
-            return EXT4W_STATUS_UNSUPPORTED_RW_FEATURE;
-        }
-    }
-
+    // lwext4 checks the clean state and journal on the same open device
+    // before enabling writes. Never run recovery on a read-only mount.
     rc = ext4_mount(device_name_.c_str(), mount_point_.c_str(), read_only);
     if (rc != EOK) {
         dbg("Mount: ext4_mount failed rc=%d", rc);
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
-        flush_fn_ = nullptr;
-        return STATUS_UNSUCCESSFUL;
+        if (rc == EXT4_ERR_RECOVERY_REQUIRED)
+            return EXT4W_STATUS_RECOVERY_REQUIRED;
+        if (rc == ENOTSUP && !read_only)
+            return EXT4W_STATUS_UNSUPPORTED_RW_FEATURE;
+        return ErrnoToNtStatus(rc);
     }
-
-    rc = ext4_recover(mount_point_.c_str());
-    if (rc != EOK && rc != ENOTSUP)
-        dbg("Mount: ext4_recover failed rc=%d (non-fatal)", rc);
 
     if (!read_only) {
         rc = ext4_journal_start(mount_point_.c_str());
-        if (rc != EOK)
-            dbg("Mount: ext4_journal_start failed rc=%d (non-fatal)", rc);
-        rc = ext4_cache_write_back(mount_point_.c_str(), true);
-        if (rc != EOK)
-            dbg("Mount: ext4_cache_write_back(true) failed rc=%d", rc);
+        if (rc == EOK)
+            rc = ext4_cache_write_back(mount_point_.c_str(), true);
+        if (rc != EOK) {
+            dbg("Mount: journal/cache startup failed rc=%d", rc);
+            ext4_umount(mount_point_.c_str());
+            ext4_device_unregister(device_name_.c_str());
+            bdev_ = nullptr;
+            return ErrnoToNtStatus(rc);
+        }
     }
 
     FSP_FSCTL_VOLUME_PARAMS volume_params;
@@ -379,14 +294,9 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
 
     if (!NT_SUCCESS(status)) {
         dbg("Mount: FspFileSystemCreate failed status=0x%08lX", status);
-        if (!read_only_) {
-            ext4_cache_write_back(mount_point_.c_str(), false);
-            ext4_journal_stop(mount_point_.c_str());
-        }
         ext4_umount(mount_point_.c_str());
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
-        flush_fn_ = nullptr;
         return status;
     }
 
@@ -397,14 +307,9 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
         dbg("Mount: FspFileSystemSetMountPoint failed status=0x%08lX", status);
         FspFileSystemDelete(fs_);
         fs_ = nullptr;
-        if (!read_only_) {
-            ext4_cache_write_back(mount_point_.c_str(), false);
-            ext4_journal_stop(mount_point_.c_str());
-        }
         ext4_umount(mount_point_.c_str());
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
-        flush_fn_ = nullptr;
         return status;
     }
 
@@ -419,14 +324,9 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
         FspFileSystemDelete(fs_);
         fs_ = nullptr;
         std::lock_guard<std::mutex> relock(Ext4FileSystem::global_ext4_mutex());
-        if (!read_only_) {
-            ext4_cache_write_back(mount_point_.c_str(), false);
-            ext4_journal_stop(mount_point_.c_str());
-        }
         ext4_umount(mount_point_.c_str());
         ext4_device_unregister(device_name_.c_str());
         bdev_ = nullptr;
-        flush_fn_ = nullptr;
         return status;
     }
 
@@ -434,7 +334,7 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     return STATUS_SUCCESS;
 }
 
-void Ext4FileSystem::Unmount()
+bool Ext4FileSystem::Unmount()
 {
     // Stop WinFsp dispatcher BEFORE acquiring global_ext4_mutex() so any
     // in-flight callback can finish cleanly without deadlocking.
@@ -452,23 +352,13 @@ void Ext4FileSystem::Unmount()
     }
     valid_contexts_.clear();
 
-    if (bdev_) {
-        if (!read_only_) {
-            ext4_cache_write_back(mount_point_.c_str(), false);
-            int rc = ext4_journal_stop(mount_point_.c_str());
-            dbg("Unmount: ext4_journal_stop rc=%d", rc);
-        }
-
-        ext4_cache_flush(mount_point_.c_str());
-        ext4_umount(mount_point_.c_str());
-        ext4_device_unregister(device_name_.c_str());
-
-        if (!read_only_ && flush_fn_)
-            flush_fn_(bdev_);
-
-        bdev_ = nullptr;
-        flush_fn_ = nullptr;
-    }
+    if (!bdev_)
+        return true;
+    int rc = ext4_umount(mount_point_.c_str());
+    ext4_device_unregister(device_name_.c_str());
+    bdev_ = nullptr;
+    dbg("Unmount: rc=%d", rc);
+    return rc == EOK;
 }
 
 // --- Metadata & Security Helpers ---
@@ -920,6 +810,10 @@ NTSTATUS NTAPI Ext4FileSystem::OnWrite(FSP_FILE_SYSTEM* FileSystem,
     uint64_t write_offset = WriteToEndOfFile ? file_size : Offset;
     ULONG write_length = Length;
 
+    if (write_offset > INT64_MAX || write_length > INT64_MAX - write_offset) {
+        ext4_fclose(&f);
+        return STATUS_INVALID_PARAMETER;
+    }
     if (ConstrainedIo) {
         if (write_offset >= file_size) {
             ext4_fclose(&f);
@@ -977,8 +871,10 @@ NTSTATUS NTAPI Ext4FileSystem::OnReadDirectory(FSP_FILE_SYSTEM* FileSystem,
     PVOID Buffer, ULONG Length, PULONG PBytesTransferred)
 {
     auto* self = GetSelf(FileSystem);
+    // Use the same lock order as Close: context registry, then directory buffer.
+    std::lock_guard<std::mutex> lock(global_ext4_mutex());
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
-    if (!ctx || !ctx->is_directory)
+    if (!ctx || !self->valid_contexts_.count(ctx) || !ctx->is_directory)
         return STATUS_INVALID_DEVICE_REQUEST;
 
     NTSTATUS dir_buf_result = STATUS_SUCCESS;
@@ -986,7 +882,6 @@ NTSTATUS NTAPI Ext4FileSystem::OnReadDirectory(FSP_FILE_SYSTEM* FileSystem,
                                             nullptr == Marker,
                                             &dir_buf_result)) {
         {
-            std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
             std::string dir_path = self->ToExt4Path(ctx->path.c_str());
 
             struct ext4_sblock* sb = nullptr;
@@ -1159,6 +1054,8 @@ NTSTATUS NTAPI Ext4FileSystem::OnSetFileSize(FSP_FILE_SYSTEM* FileSystem,
         return STATUS_INVALID_DEVICE_REQUEST;
 
     std::string path = self->ToExt4Path(ctx->path.c_str());
+    if (NewSize > INT64_MAX)
+        return STATUS_INVALID_PARAMETER;
     if (SetAllocationSize)
         return self->FillFileInfo(path.c_str(), FileInfo);
 
@@ -1305,9 +1202,9 @@ NTSTATUS NTAPI Ext4FileSystem::OnFlush(FSP_FILE_SYSTEM* FileSystem,
     std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
 
     if (!self->read_only_) {
-        ext4_cache_flush(self->mount_point_.c_str());
-        if (self->flush_fn_ && self->bdev_)
-            self->flush_fn_(self->bdev_);
+        if (ext4_cache_flush(self->mount_point_.c_str()) != EOK ||
+            ext4_block_sync(self->bdev_) != EOK)
+            return STATUS_IO_DEVICE_ERROR;
     }
 
     if (FileContext && FileInfo) {

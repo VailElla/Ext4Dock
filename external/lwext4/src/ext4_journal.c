@@ -46,7 +46,7 @@
 #include <ext4_journal.h>
 #include <ext4_blockdev.h>
 #include <ext4_crc32.h>
-#include <ext4_journal.h>
+#include <ext4_inode.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -340,7 +340,7 @@ static uint32_t jbd_block_csum(struct jbd_fs *jbd_fs, const void *buf,
 		/* Calculate crc32c checksum against tho whole block */
 		checksum = ext4_crc32c(checksum, buf,
 				block_size);
-	} else if (JBD_HAS_INCOMPAT_FEATURE(&jbd_fs->sb,
+	} else if (JBD_HAS_COMPAT_FEATURE(&jbd_fs->sb,
 				     JBD_FEATURE_COMPAT_CHECKSUM)) {
 		uint32_t block_size = jbd_get32(&jbd_fs->sb, blocksize);
 		/* Calculate crc32c checksum against tho whole block */
@@ -456,6 +456,9 @@ int jbd_get_fs(struct ext4_fs *fs,
 	 *        missing.*/
 	journal_ino = ext4_get32(&fs->sb, journal_inode_number);
 
+	if (!journal_ino || ext4_get32(&fs->sb, journal_dev))
+		return ENOTSUP;
+
 	rc = ext4_fs_get_inode_ref(fs,
 				   journal_ino,
 				   &jbd_fs->inode_ref);
@@ -471,8 +474,31 @@ int jbd_get_fs(struct ext4_fs *fs,
 		goto Error;
 	}
 
-	if (rc == EOK)
-		jbd_fs->bdev = fs->bdev;
+	/* Never use an on-disk journal length as a buffer size until it
+	 * agrees with the filesystem block size and the journal inode. */
+	struct jbd_sb *sb = &jbd_fs->sb;
+	uint32_t blocksize = ext4_sb_get_block_size(&fs->sb);
+	uint32_t first = jbd_get32(sb, first), maxlen = jbd_get32(sb, maxlen);
+	uint32_t incompat = jbd_get32(sb, feature_incompat);
+	if (jbd_get32(sb, blocksize) != blocksize || !first || first >= maxlen ||
+	    maxlen - first < 8 || (uint64_t)maxlen * blocksize >
+	    ext4_inode_get_size(&fs->sb, jbd_fs->inode_ref.inode) ||
+	    (sb->start && (jbd_get32(sb, start) < first || jbd_get32(sb, start) >= maxlen))) {
+		rc = EIO;
+		goto Error;
+	}
+	if (sb->feature_compat || sb->feature_ro_compat ||
+	    (incompat & ~JBD_KNOWN_INCOMPAT_FEATURES) ||
+	    (incompat & JBD_FEATURE_INCOMPAT_ASYNC_COMMIT) ||
+	    ((incompat & JBD_FEATURE_INCOMPAT_CSUM_V2) &&
+	     (incompat & JBD_FEATURE_INCOMPAT_CSUM_V3)) ||
+	    (jbd_has_csum(sb) && sb->checksum_type != JBD_CRC32C_CHKSUM) ||
+	    (!(incompat & JBD_FEATURE_INCOMPAT_64BIT) &&
+	     ext4_sb_get_blocks_cnt(&fs->sb) > UINT32_MAX)) {
+		rc = ENOTSUP;
+		goto Error;
+	}
+	jbd_fs->bdev = fs->bdev;
 
 	return rc;
 Error:
@@ -508,6 +534,8 @@ int jbd_inode_bmap(struct jbd_fs *jbd_fs,
 			iblock,
 			fblock,
 			false);
+	if (rc == EOK && (!*fblock || *fblock >= jbd_fs->inode_ref.fs->bdev->lg_bcnt))
+		return EIO;
 	return rc;
 }
 
@@ -559,6 +587,8 @@ static int jbd_block_get_noread(struct jbd_fs *jbd_fs,
 	int rc;
 	struct ext4_blockdev *bdev = jbd_fs->bdev;
 	ext4_lblk_t iblock = (ext4_lblk_t)fblock;
+	if (!iblock || jbd_fs->bdev->write_error)
+		return EIO;
 	rc = jbd_inode_bmap(jbd_fs, iblock,
 			    &fblock);
 	if (rc != EOK)
@@ -769,7 +799,7 @@ jbd_write_block_tag(struct jbd_fs *jbd_fs,
 
 	} else {
 		struct jbd_block_tag *tag = __tag;
-		memset(tag, 0, sizeof(struct jbd_block_tag));
+		memset(tag, 0, tag_bytes);
 		jbd_set32(tag, blocknr, (uint32_t)tag_info->block);
 		if (JBD_HAS_INCOMPAT_FEATURE(&jbd_fs->sb,
 					     JBD_FEATURE_INCOMPAT_64BIT))
@@ -1269,6 +1299,8 @@ int jbd_journal_start(struct jbd_fs *jbd_fs,
 		      struct jbd_journal *journal)
 {
 	int r;
+	if (jbd_fs->sb.start || jbd_fs->sb.error_val)
+		return EIO;
 	uint32_t features_incompatible =
 			ext4_get32(&jbd_fs->inode_ref.fs->sb,
 				   features_incompatible);
@@ -1302,6 +1334,11 @@ int jbd_journal_start(struct jbd_fs *jbd_fs,
 	if (r != EOK)
 		return r;
 
+	r = ext4_block_sync(jbd_fs->bdev);
+	if (r != EOK)
+		return r;
+	journal->disk_start = 0;
+	journal->sb_dirty = false;
 	jbd_fs->bdev->journal = journal;
 	return EOK;
 }
@@ -1319,7 +1356,10 @@ static void jbd_journal_flush_trans(struct jbd_trans *trans)
 	struct jbd_journal *journal = trans->journal;
 	struct ext4_fs *fs = journal->jbd_fs->inode_ref.fs;
 	void *tmp_data = ext4_malloc(journal->block_size);
-	ext4_assert(tmp_data);
+	if (!tmp_data)
+		fs->bdev->write_error = ENOMEM;
+	else if (fs->bdev->journal_unsynced)
+		ext4_block_sync(fs->bdev);
 
 	TAILQ_FOREACH_SAFE(jbd_buf, &trans->buf_queue, buf_node,
 			tmp) {
@@ -1341,12 +1381,17 @@ static void jbd_journal_flush_trans(struct jbd_trans *trans)
 			r = jbd_block_get(journal->jbd_fs,
 						&jbd_block,
 						jbd_buf->jbd_lba);
-			ext4_assert(r == EOK);
-			memcpy(tmp_data, jbd_block.data,
-					journal->block_size);
-			ext4_block_set(fs->bdev, &jbd_block);
-			r = ext4_blocks_set_direct(fs->bdev, tmp_data,
-					jbd_buf->block_rec->lba, 1);
+			if (r == EOK) {
+				if (tmp_data)
+					memcpy(tmp_data, jbd_block.data, journal->block_size);
+				ext4_block_set(fs->bdev, &jbd_block);
+				r = fs->bdev->write_error;
+				if (r == EOK)
+					r = ext4_blocks_set_direct(fs->bdev, tmp_data,
+						jbd_buf->block_rec->lba, 1);
+			} else {
+				fs->bdev->write_error = r;
+			}
 			jbd_trans_end_write(fs->bdev->bc, buf, r, jbd_buf);
 		}
 
@@ -1368,6 +1413,7 @@ jbd_journal_skip_pure_revoke(struct jbd_journal *journal,
 	jbd_journal_free_trans(journal,
 			trans, false);
 	jbd_journal_write_sb(journal);
+	journal->sb_dirty = true;
 }
 
 void
@@ -1399,6 +1445,7 @@ jbd_journal_purge_cp_trans(struct jbd_journal *journal,
 						trans,
 						false);
 				jbd_journal_write_sb(journal);
+				journal->sb_dirty = true;
 			} else if (!flush) {
 				journal->start =
 					trans->start_iblock;
@@ -1407,6 +1454,7 @@ jbd_journal_purge_cp_trans(struct jbd_journal *journal,
 				journal->trans_id =
 					trans->trans_id;
 				jbd_journal_write_sb(journal);
+				journal->sb_dirty = true;
 				break;
 			} else
 				jbd_journal_flush_trans(trans);
@@ -1436,6 +1484,19 @@ int jbd_journal_stop(struct jbd_journal *journal)
 			 DBG_WARN "There are still block records "
 			 	  "in this journal session!\n");
 
+	/* Persist home blocks, then the empty journal, then clear RECOVER. */
+	r = ext4_block_sync(jbd_fs->bdev);
+	if (r != EOK)
+		return r;
+	journal->start = 0;
+	jbd_journal_write_sb(journal);
+	r = jbd_write_sb(jbd_fs);
+	if (r != EOK)
+		return r;
+	r = ext4_block_sync(jbd_fs->bdev);
+	if (r != EOK)
+		return r;
+
 	features_incompatible =
 		ext4_get32(&jbd_fs->inode_ref.fs->sb,
 			   features_incompatible);
@@ -1448,9 +1509,8 @@ int jbd_journal_stop(struct jbd_journal *journal)
 	if (r != EOK)
 		return r;
 
-	journal->start = 0;
-	jbd_journal_write_sb(journal);
-	return jbd_write_sb(journal->jbd_fs);
+	jbd_fs->bdev->journal = NULL;
+	return ext4_block_sync(jbd_fs->bdev);
 }
 
 /**@brief  Allocate a block in the journal.
@@ -1470,8 +1530,27 @@ static uint32_t jbd_journal_alloc_block(struct jbd_journal *journal,
 	while (journal->last == journal->start && !TAILQ_EMPTY(&journal->cp_queue)) {
 		jbd_journal_purge_cp_trans(journal, true, true);
 	}
-	ext4_assert(journal->last != journal->start);
-
+	if (journal->last == journal->start) {
+		/* A single transaction cannot overwrite its own log. */
+		journal->jbd_fs->bdev->write_error = EIO;
+		return 0;
+	}
+	if (journal->sb_dirty && journal->disk_start == start_block) {
+		if (ext4_block_sync(journal->jbd_fs->bdev) != EOK)
+			return 0;
+		uint32_t saved_start = journal->start;
+		if (TAILQ_EMPTY(&journal->cp_queue))
+			journal->start = 0;
+		jbd_journal_write_sb(journal);
+		int sr = jbd_write_sb(journal->jbd_fs);
+		journal->disk_start = journal->start;
+		journal->start = saved_start;
+		if (sr == EOK)
+			sr = ext4_block_sync(journal->jbd_fs->bdev);
+		if (sr != EOK)
+			return 0;
+		journal->sb_dirty = false;
+	}
 	return start_block;
 }
 
@@ -1790,7 +1869,7 @@ static int jbd_trans_write_commit_block(struct jbd_trans *trans)
 	jbd_set32(&header->header, blocktype, JBD_COMMIT_BLOCK);
 	jbd_set32(&header->header, sequence, trans->trans_id);
 
-	if (JBD_HAS_INCOMPAT_FEATURE(&journal->jbd_fs->sb,
+	if (JBD_HAS_COMPAT_FEATURE(&journal->jbd_fs->sb,
 				JBD_FEATURE_COMPAT_CHECKSUM)) {
 		header->chksum_type = JBD_CRC32_CHKSUM;
 		header->chksum_size = JBD_CRC32_CHKSUM_SIZE;
@@ -2168,8 +2247,9 @@ static void jbd_trans_end_write(struct ext4_bcache *bc __unused,
 			jbd_journal_free_trans(journal, trans, false);
 
 			jbd_journal_purge_cp_trans(journal, false, false);
-			jbd_journal_write_sb(journal);
-			jbd_write_sb(journal->jbd_fs);
+			/* Defer persisting the advanced journal tail until wrap,
+			 * flush, or unmount so checkpointing stays fast. */
+			journal->sb_dirty = true;
 		}
 	}
 }
@@ -2203,9 +2283,12 @@ static int __jbd_journal_commit_trans(struct jbd_journal *journal,
 		goto Finish;
 	}
 
+	/* Defer the durable write barrier until a home block is flushed,
+	 * the journal wraps, OnFlush runs, or unmount completes. */
 	rc = jbd_trans_write_commit_block(trans);
 	if (rc != EOK)
 		goto Finish;
+	journal->jbd_fs->bdev->journal_unsynced = true;
 
 	journal->alloc_trans_id++;
 
@@ -2250,7 +2333,19 @@ static int __jbd_journal_commit_trans(struct jbd_journal *journal,
 			wrap(&journal->jbd_fs->sb, journal->start);
 			journal->trans_id = trans->trans_id;
 			jbd_journal_write_sb(journal);
-			jbd_write_sb(journal->jbd_fs);
+			if (journal->disk_start == 0) {
+				rc = ext4_block_sync(journal->jbd_fs->bdev);
+				if (rc == EOK)
+					rc = jbd_write_sb(journal->jbd_fs);
+				if (rc == EOK)
+					rc = ext4_block_sync(journal->jbd_fs->bdev);
+				if (rc != EOK)
+					goto Finish;
+				journal->disk_start = journal->start;
+				journal->sb_dirty = false;
+			} else {
+				journal->sb_dirty = true;
+			}
 			TAILQ_INSERT_TAIL(&journal->cp_queue, trans,
 					trans_node);
 			jbd_journal_cp_trans(journal, trans);
@@ -2260,6 +2355,7 @@ static int __jbd_journal_commit_trans(struct jbd_journal *journal,
 			wrap(&journal->jbd_fs->sb, journal->start);
 			journal->trans_id = trans->trans_id + 1;
 			jbd_journal_write_sb(journal);
+			journal->sb_dirty = true;
 			jbd_journal_free_trans(journal, trans, false);
 		}
 	} else {

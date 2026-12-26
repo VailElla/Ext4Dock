@@ -155,7 +155,15 @@ bool ext4_sb_check(struct ext4_sblock *s)
 	if (ext4_get32(s, inodes_per_group) == 0)
 		return false;
 
-	if (ext4_get16(s, inode_size) < 128)
+	/* Validate sizes before shifting, dividing, or walking bitmaps. */
+	if (ext4_get32(s, log_block_size) > 6)
+		return false;
+	uint32_t block_size = ext4_sb_get_block_size(s);
+	uint16_t inode_size = ext4_get16(s, inode_size);
+	if (inode_size < 128 || inode_size > block_size ||
+	    (inode_size & (inode_size - 1)) != 0 ||
+	    ext4_get32(s, blocks_per_group) > 8 * block_size ||
+	    ext4_get32(s, inodes_per_group) > 8 * block_size)
 		return false;
 
 	if (ext4_get32(s, first_inode) < 11)
@@ -164,7 +172,8 @@ bool ext4_sb_check(struct ext4_sblock *s)
 	if (ext4_sb_get_desc_size(s) < EXT4_MIN_BLOCK_GROUP_DESCRIPTOR_SIZE)
 		return false;
 
-	if (ext4_sb_get_desc_size(s) > EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+	if (ext4_sb_get_desc_size(s) > EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE ||
+	    block_size % ext4_sb_get_desc_size(s) != 0)
 		return false;
 
 	if (!ext4_sb_verify_csum(s))

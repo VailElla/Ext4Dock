@@ -98,6 +98,8 @@ struct jbd_journal {
 	uint32_t first;
 	uint32_t start;
 	uint32_t last;
+	uint32_t disk_start;
+	bool sb_dirty;
 	uint32_t trans_id;
 	uint32_t alloc_trans_id;
 

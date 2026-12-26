@@ -342,8 +342,7 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
                           const wchar_t* mount_point,
                           const wchar_t* source_label,
                           bool interactive, bool read_only,
-                          void (*destroy_fn)(struct ext4_blockdev*),
-                          Ext4FileSystem::FlushFn flush_fn = nullptr)
+                          void (*destroy_fn)(struct ext4_blockdev*))
 {
     // Mount the ext4 filesystem via WinFsp
     Ext4FileSystem fs;
@@ -351,7 +350,7 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
     // mount_point is like "Z:" — take the first character.
     char instance_id = (mount_point && mount_point[0]) ?
         static_cast<char>(mount_point[0]) : 'A';
-    NTSTATUS status = fs.Mount(bdev, mount_point, read_only, instance_id, flush_fn);
+    NTSTATUS status = fs.Mount(bdev, mount_point, read_only, instance_id);
     if (!NT_SUCCESS(status)) {
         printf("\n\n");
         if (status == 0xC0000035) {
@@ -370,11 +369,10 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
             printf("  %s\n", tr(
                 "Try a different letter (like Z: or Y:).",
                 "Tente outra letra (como Z: ou Y:)."));
-        } else if (status == EXT4W_STATUS_ORPHAN_RECOVERY_REQUIRED) {
-            printf("  Error: Linux orphan recovery is required before a "
+        } else if (status == EXT4W_STATUS_RECOVERY_REQUIRED) {
+            printf("  Error: Linux filesystem recovery is required before a "
                    "read-write mount.\n");
-            printf("  Boot Linux, let it mount this filesystem, then shut "
-                   "Linux down cleanly and retry.\n");
+            printf("  Have the unmounted filesystem checked in Linux before retrying.\n");
             printf("  Read-only mounting remains available.\n");
         } else if (status == EXT4W_STATUS_UNSUPPORTED_RW_FEATURE) {
             printf("  Error: this filesystem uses a feature that this build "
@@ -430,8 +428,12 @@ static int mount_and_wait(struct ext4_blockdev* bdev,
     // Cleanup
     printf("  %s", tr("Unmounting...", "Desmontando..."));
     fflush(stdout);
-    fs.Unmount();
+    bool clean = fs.Unmount();
     destroy_fn(bdev);
+    if (!clean) {
+        fprintf(stderr, "Unmount failed; check the filesystem in Linux.\n");
+        return 1;
+    }
     printf(" OK!\n");
 
     if (interactive) {
@@ -473,7 +475,7 @@ static int run(const wchar_t* image_path, const wchar_t* mount_point,
     printf("  %s", tr("Mounting...", "Montando..."));
     fflush(stdout);
 
-    struct ext4_blockdev* bdev = create_file_blockdev(image_path_utf8);
+    struct ext4_blockdev* bdev = create_file_blockdev(image_path_utf8, read_only);
     if (!bdev) {
         printf("\n\n  %s\n", tr(
             "Error: could not open the image file.",
@@ -486,7 +488,7 @@ static int run(const wchar_t* image_path, const wchar_t* mount_point,
     }
 
     return mount_and_wait(bdev, mount_point, image_path, interactive,
-                          read_only, destroy_file_blockdev, flush_file_blockdev);
+                          read_only, destroy_file_blockdev);
 }
 
 // Forward declarations for functions defined later in this file
@@ -541,7 +543,7 @@ static int run_partition(const wchar_t* device_path,
     }
 
     return mount_and_wait(bdev, mount_point, display_name, interactive,
-                          read_only, destroy_partition_blockdev, flush_partition_blockdev);
+                          read_only, destroy_partition_blockdev);
 }
 
 // Check if a path looks like a Windows device path (starts with \\ or //)
@@ -715,7 +717,7 @@ static int do_open_device(const wchar_t* device_path, DWORD parent_pid,
     DWORD access = read_only ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
 
     HANDLE h = CreateFileW(device_path, access,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
 
     if (h == INVALID_HANDLE_VALUE)

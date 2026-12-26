@@ -79,7 +79,8 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 		return ENOTSUP;
 
 	bsize = ext4_sb_get_block_size(&fs->sb);
-	if (bsize > EXT4_MAX_BLOCK_SIZE)
+	if (bsize > EXT4_MAX_BLOCK_SIZE ||
+	    ext4_sb_get_blocks_cnt(&fs->sb) > bdev->part_size / bsize)
 		return ENXIO;
 
 	r = ext4_fs_check_features(fs, &read_only);
@@ -109,18 +110,19 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 				"last umount error: superblock fs_error flag\n");
 
 
-	if (!fs->read_only) {
-		/* Mark system as mounted */
-		ext4_set16(&fs->sb, state, EXT4_SUPERBLOCK_STATE_ERROR_FS);
-		r = ext4_sb_write(fs->bdev, &fs->sb);
-		if (r != EOK)
-			return r;
+	return fs->read_only ? EOK : ext4_fs_start_writes(fs);
+}
 
-		/*Update mount count*/
-		ext4_set16(&fs->sb, mount_count, ext4_get16(&fs->sb, mount_count) + 1);
-	}
+int ext4_fs_start_writes(struct ext4_fs *fs)
+{
+	fs->read_only = false;
+	ext4_set16(&fs->sb, state, EXT4_SUPERBLOCK_STATE_ERROR_FS);
+	int rc = ext4_sb_write(fs->bdev, &fs->sb);
+	if (rc != EOK)
+		return rc;
 
-	return r;
+	ext4_set16(&fs->sb, mount_count, ext4_get16(&fs->sb, mount_count) + 1);
+	return EOK;
 }
 
 int ext4_fs_fini(struct ext4_fs *fs)
@@ -571,6 +573,9 @@ static bool ext4_fs_verify_bg_csum(struct ext4_sblock *sb,
 int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 				struct ext4_block_group_ref *ref)
 {
+	if (bgid >= ext4_block_group_cnt(&fs->sb))
+		return EIO;
+
 	/* Compute number of descriptors, that fits in one data block */
 	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
 	uint32_t dsc_cnt = block_size / ext4_sb_get_desc_size(&fs->sb);
@@ -596,7 +601,13 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 			 DBG_WARN "Block group descriptor checksum failed."
 			 "Block group index: %" PRIu32"\n",
 			 bgid);
+		ext4_block_set(fs->bdev, &ref->block);
+		return EIO;
 	}
+
+	/* A probe or read-only lookup must never initialize lazy bitmaps. */
+	if (fs->read_only)
+		return EOK;
 
 	if (ext4_bg_has_flag(bg, EXT4_BLOCK_GROUP_BLOCK_UNINIT)) {
 		rc = ext4_fs_init_block_bitmap(ref);
@@ -721,6 +732,9 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			struct ext4_inode_ref *ref,
 			bool initialized)
 {
+	if (!index || index > ext4_get32(&fs->sb, inodes_count))
+		return EIO;
+
 	/* Compute number of i-nodes, that fits in one data block */
 	uint32_t inodes_per_group = ext4_get32(&fs->sb, inodes_per_group);
 
@@ -753,7 +767,7 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	/* Compute position of i-node in the block group */
 	uint16_t inode_size = ext4_get16(&fs->sb, inode_size);
 	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
-	uint32_t byte_offset_in_group = offset_in_group * inode_size;
+	uint64_t byte_offset_in_group = (uint64_t)offset_in_group * inode_size;
 
 	/* Compute block address */
 	ext4_fsblk_t block_id =
@@ -778,6 +792,8 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			DBG_WARN "Inode checksum failed."
 			"Inode: %" PRIu32"\n",
 			ref->index);
+		ext4_block_set(fs->bdev, &ref->block);
+		return EIO;
 	}
 
 	return EOK;

@@ -24,10 +24,10 @@ extern "C" {
 // Create an lwext4 block device backed by a regular image file (e.g. "test.img").
 // Returns nullptr if the file cannot be opened.
 // Caller must free with destroy_file_blockdev().
-struct ext4_blockdev* create_file_blockdev(const char* path);
+struct ext4_blockdev* create_file_blockdev(const char* path, bool read_only = false);
 
 // Flush OS buffers for a file-backed block device to stable storage.
-void flush_file_blockdev(struct ext4_blockdev* bdev);
+int flush_file_blockdev(struct ext4_blockdev* bdev);
 
 // Free a block device created by create_file_blockdev().
 void destroy_file_blockdev(struct ext4_blockdev* bdev);

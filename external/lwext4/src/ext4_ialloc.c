@@ -185,6 +185,9 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
 			bg_ref.index);
+		ext4_block_set(bg_ref.fs->bdev, &b);
+		ext4_fs_put_block_group_ref(&bg_ref);
+		return EIO;
 	}
 
 	/* Free i-node in the bitmap */
@@ -278,6 +281,9 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 					DBG_WARN "Bitmap checksum failed."
 					"Group: %" PRIu32"\n",
 					bg_ref.index);
+				ext4_block_set(bg_ref.fs->bdev, &b);
+				ext4_fs_put_block_group_ref(&bg_ref);
+				return EIO;
 			}
 
 			/* Try to allocate i-node in the bitmap */

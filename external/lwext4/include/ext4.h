@@ -140,6 +140,7 @@ int ext4_device_unregister_all(void);
  * @param   read_only mount as read-only mode.
  *
  * @return Standard error code */
+#define EXT4_ERR_RECOVERY_REQUIRED 2001
 int ext4_mount(const char *dev_name,
 	       const char *mount_point,
 	       bool read_only);

@@ -57,29 +57,12 @@ static int file_open(struct ext4_blockdev* bdev)
     if (data->wpath.empty())
         return EINVAL;
 
-    data->read_only = false;
     data->handle = CreateFileW(
         data->wpath.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-
-    if (data->handle == INVALID_HANDLE_VALUE) {
-        data->read_only = true;
-        data->handle = CreateFileW(
-            data->wpath.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (data->handle == INVALID_HANDLE_VALUE)
-            return EIO;
-    }
+        data->read_only ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (data->handle == INVALID_HANDLE_VALUE)
+        return EIO;
 
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(data->handle, &size) || size.QuadPart <= 0) {
@@ -102,6 +85,8 @@ static int file_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
     if (data->handle == INVALID_HANDLE_VALUE)
         return EIO;
 
+    if (blk_id > bdev->bdif->ph_bcnt || blk_cnt > bdev->bdif->ph_bcnt - blk_id)
+        return EINVAL;
     uint64_t total_bytes = static_cast<uint64_t>(blk_cnt) * BLOCK_SIZE;
     LARGE_INTEGER offset;
     offset.QuadPart = static_cast<LONGLONG>(blk_id * BLOCK_SIZE);
@@ -133,6 +118,8 @@ static int file_bwrite(struct ext4_blockdev* bdev, const void* buf,
     if (data->read_only)
         return EPERM;
 
+    if (blk_id > bdev->bdif->ph_bcnt || blk_cnt > bdev->bdif->ph_bcnt - blk_id)
+        return EINVAL;
     uint64_t total_bytes = static_cast<uint64_t>(blk_cnt) * BLOCK_SIZE;
     LARGE_INTEGER offset;
     offset.QuadPart = static_cast<LONGLONG>(blk_id * BLOCK_SIZE);
@@ -169,24 +156,25 @@ static int file_close(struct ext4_blockdev* bdev)
     return EOK;
 }
 
-void flush_file_blockdev(struct ext4_blockdev* bdev)
+int flush_file_blockdev(struct ext4_blockdev* bdev)
 {
     if (!bdev || !bdev->bdif || !bdev->bdif->p_user)
-        return;
+        return EINVAL;
 
     auto* data = static_cast<file_blockdev_data*>(bdev->bdif->p_user);
-    if (data->handle != INVALID_HANDLE_VALUE && !data->read_only)
-        FlushFileBuffers(data->handle);
+    if (data->handle == INVALID_HANDLE_VALUE)
+        return EIO;
+    return data->read_only || FlushFileBuffers(data->handle) ? EOK : EIO;
 }
 
-struct ext4_blockdev* create_file_blockdev(const char* path)
+struct ext4_blockdev* create_file_blockdev(const char* path, bool read_only)
 {
     if (!path || !*path)
         return nullptr;
 
     auto* data = new file_blockdev_data{};
     data->handle = INVALID_HANDLE_VALUE;
-    data->read_only = false;
+    data->read_only = read_only;
     data->wpath = utf8_to_wide(path);
 
     std::memset(&data->iface, 0, sizeof(data->iface));
@@ -194,6 +182,7 @@ struct ext4_blockdev* create_file_blockdev(const char* path)
     data->iface.bread = file_bread;
     data->iface.bwrite = file_bwrite;
     data->iface.close = file_close;
+    data->iface.flush = flush_file_blockdev;
     data->iface.ph_bsize = BLOCK_SIZE;
     data->iface.ph_bcnt = 0;
     data->iface.ph_bbuf = data->block_buf;

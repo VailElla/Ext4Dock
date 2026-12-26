@@ -81,7 +81,7 @@ static uint32_t detect_logical_sector_size(HANDLE h)
             return align.BytesPerLogicalSector;
     }
 
-    return BLOCK_SIZE;
+    return 0;
 }
 
 static int part_open(struct ext4_blockdev* bdev)
@@ -94,7 +94,7 @@ static int part_open(struct ext4_blockdev* bdev)
         DWORD access = data->read_only ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
 
         data->handle = CreateFileW(data->path, access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            FILE_SHARE_READ, nullptr,
             OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
 
         if (data->handle == INVALID_HANDLE_VALUE) {
@@ -105,7 +105,7 @@ static int part_open(struct ext4_blockdev* bdev)
     }
 
     LARGE_INTEGER size;
-    if (!get_partition_size(data->handle, &size)) {
+    if (!get_partition_size(data->handle, &size) || size.QuadPart <= 0) {
         dbg("part_open: cannot get size (err=%lu)", GetLastError());
         if (!data->retain_handle_between_mounts) {
             CloseHandle(data->handle);
@@ -115,6 +115,13 @@ static int part_open(struct ext4_blockdev* bdev)
     }
 
     data->io_sector_size = detect_logical_sector_size(data->handle);
+    if (!data->io_sector_size || size.QuadPart % data->io_sector_size) {
+        if (!data->retain_handle_between_mounts) {
+            CloseHandle(data->handle);
+            data->handle = INVALID_HANDLE_VALUE;
+        }
+        return EINVAL;
+    }
 
     bdev->bdif->ph_bcnt = static_cast<uint64_t>(size.QuadPart) / BLOCK_SIZE;
     bdev->part_offset = 0;
@@ -133,6 +140,8 @@ static int part_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
 
     if (blk_cnt == 0)
         return EOK;
+    if (blk_id > bdev->bdif->ph_bcnt || blk_cnt > bdev->bdif->ph_bcnt - blk_id)
+        return EINVAL;
     if (blk_cnt > 0xFFFFFFFFULL / BLOCK_SIZE)
         return ENOMEM;
 
@@ -194,6 +203,8 @@ static int part_bwrite(struct ext4_blockdev* bdev, const void* buf,
         return EPERM;
     if (blk_cnt == 0)
         return EOK;
+    if (blk_id > bdev->bdif->ph_bcnt || blk_cnt > bdev->bdif->ph_bcnt - blk_id)
+        return EINVAL;
     if (blk_cnt > 0xFFFFFFFFULL / BLOCK_SIZE)
         return ENOMEM;
 
@@ -279,14 +290,15 @@ static int part_close(struct ext4_blockdev* bdev)
     return EOK;
 }
 
-void flush_partition_blockdev(struct ext4_blockdev* bdev)
+int flush_partition_blockdev(struct ext4_blockdev* bdev)
 {
     if (!bdev || !bdev->bdif || !bdev->bdif->p_user)
-        return;
+        return EINVAL;
 
     auto* data = static_cast<partition_blockdev_data*>(bdev->bdif->p_user);
-    if (data->handle != INVALID_HANDLE_VALUE && !data->read_only)
-        FlushFileBuffers(data->handle);
+    if (data->handle == INVALID_HANDLE_VALUE)
+        return EIO;
+    return data->read_only || FlushFileBuffers(data->handle) ? EOK : EIO;
 }
 
 struct ext4_blockdev* create_partition_blockdev(const wchar_t* device_path,
@@ -306,6 +318,7 @@ struct ext4_blockdev* create_partition_blockdev(const wchar_t* device_path,
     data->iface.bread = part_bread;
     data->iface.bwrite = part_bwrite;
     data->iface.close = part_close;
+    data->iface.flush = flush_partition_blockdev;
     data->iface.ph_bsize = BLOCK_SIZE;
     data->iface.ph_bcnt = 0;
     data->iface.ph_bbuf = data->block_buf;
@@ -336,6 +349,7 @@ struct ext4_blockdev* create_partition_blockdev_from_handle(void* handle,
     data->iface.bread = part_bread;
     data->iface.bwrite = part_bwrite;
     data->iface.close = part_close;
+    data->iface.flush = flush_partition_blockdev;
     data->iface.ph_bsize = BLOCK_SIZE;
     data->iface.ph_bcnt = 0;
     data->iface.ph_bbuf = data->block_buf;

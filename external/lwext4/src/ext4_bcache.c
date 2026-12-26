@@ -281,6 +281,7 @@ int ext4_bcache_alloc(struct ext4_bcache *bc, struct ext4_block *b,
 
 int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 {
+	int rc = EOK;
 	struct ext4_buf *buf = b->buf;
 
 	ext4_assert(bc && b);
@@ -321,7 +322,7 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 			    !ext4_bcache_test_flag(buf, BC_TMP))
 				ext4_bcache_insert_dirty_node(bc, buf);
 			else {
-				ext4_block_flush_buf(bc->bdev, buf);
+				rc = ext4_block_flush_buf(bc->bdev, buf);
 				ext4_bcache_clear_flag(buf, BC_FLUSH);
 			}
 		}
@@ -338,7 +339,7 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 	b->buf = NULL;
 	b->data = 0;
 
-	return EOK;
+	return rc;
 }
 
 bool ext4_bcache_is_full(struct ext4_bcache *bc)
