@@ -1,3 +1,7 @@
+<p align="center">
+  <strong>English</strong> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="./README.ja.md">日本語</a> &nbsp;·&nbsp; <a href="./README.ko.md">한국어</a>
+</p>
+
 # Ext4Dock
 
 **Ext4Dock** is a standalone, GPL-2.0 Windows user-mode filesystem driver, CLI, system tray service, and WebView2 GUI for mounting modern **ext4** partitions and disk images (`.img`) on Windows via [WinFsp](https://winfsp.dev/).
