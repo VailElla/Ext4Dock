@@ -2132,15 +2132,23 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 
 	/* find next allocated block so that we know how many
 	 * blocks we can allocate without ovelapping next extent */
-	next = ext4_ext_next_allocated_block(path);
+	/* Before the first extent the search returns that successor itself. */
+	next = ex && to_le32(ex->first_block) > iblock ?
+		to_le32(ex->first_block) : ext4_ext_next_allocated_block(path);
+	if (next <= iblock) {
+		err = EIO;
+		goto out2;
+	}
 	allocated = next - iblock;
 	if (allocated > max_blocks)
 		allocated = max_blocks;
 
 	/* allocate new block */
 	goal = ext4_ext_find_goal(inode_ref, path, iblock);
-	newblock = ext4_new_meta_blocks(inode_ref, goal, 0, &allocated, &err);
-	if (!newblock)
+	if (allocated > EXT_INIT_MAX_LEN)
+		allocated = EXT_INIT_MAX_LEN;
+	err = ext4_balloc_alloc_run(inode_ref, goal, &newblock, &allocated);
+	if (err != EOK)
 		goto out2;
 
 	/* try to insert new extent into found leaf and return */

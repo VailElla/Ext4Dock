@@ -101,6 +101,11 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			    ext4_fsblk_t goal,
 			    ext4_fsblk_t *baddr);
 
+/** Allocate up to *length contiguous blocks within a single group.
+ * On success, return the start and actual (nonzero) length. */
+int ext4_balloc_alloc_run(struct ext4_inode_ref *inode_ref, ext4_fsblk_t goal,
+			  ext4_fsblk_t *fblock, uint32_t *length);
+
 /**@brief   Try allocate selected block.
  * @param   inode_ref inode reference
  * @param   baddr block address to allocate

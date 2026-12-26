@@ -2168,11 +2168,31 @@ int ext4_fwrite_timed(ext4_file *file, const void *buf, size_t size,
 		goto Finish;
 	wb_active = true;
 
+	bool use_extents = false;
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+	use_extents = ext4_sb_feature_incom(sb, EXT4_FINCOM_EXTENTS) &&
+		      ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS);
+#endif
 	fblock_start = 0;
 	fblock_count = 0;
 	while (size >= block_size) {
-
-		while (iblk_idx < iblock_last) {
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+		if (use_extents) {
+			/* Map only complete blocks supplied by this write. */
+			uint64_t remaining = size / block_size;
+			if (iblk_idx >= UINT32_MAX || remaining > UINT32_MAX - iblk_idx) {
+				r = EFBIG;
+				goto out_fsize;
+			}
+			r = ext4_extent_get_blocks(&ref, (ext4_lblk_t)iblk_idx,
+						   (uint32_t)remaining, &fblock_start,
+						   true, &fblock_count);
+			if (r != EOK)
+				goto out_fsize;
+			iblk_idx += fblock_count;
+		}
+#endif
+		while (!use_extents && iblk_idx < iblock_last) {
 			if (iblk_idx < ifile_blocks) {
 				r = ext4_fs_init_inode_dblk_idx(&ref,
 								(ext4_lblk_t)iblk_idx,
@@ -2221,6 +2241,14 @@ int ext4_fwrite_timed(ext4_file *file, const void *buf, size_t size,
 		if (wcnt)
 			*wcnt += block_size * fblock_count;
 
+		if (use_extents) {
+			/* The partial tail append below uses i_size to find EOF. */
+			if (file->fpos > file->fsize) {
+				ext4_inode_set_size(ref.inode, file->fpos);
+				ref.dirty = true;
+			}
+			continue;
+		}
 		fblock_start = fblk;
 		fblock_count = 1;
 

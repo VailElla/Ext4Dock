@@ -45,6 +45,37 @@ static double now(void)
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
+/* Exercise holes before the first extent, writes straddling an existing
+ * extent, fragmented allocation, partial tails and in-place overwrites. */
+static int sparse_writes(int verify)
+{
+    static unsigned char expected[4 * 1024 * 1024 + 73], got[sizeof(expected)];
+    ext4_file f;
+    size_t n;
+    CHECK(ext4_fopen(&f, "/test/sparse.bin", verify ? "rb" : "wb+"));
+    if (verify) {
+        CHECK(ext4_fread(&f, got, sizeof(got), &n));
+        CHECK(n != sizeof(got) || memcmp(expected, got, sizeof(got)));
+    } else {
+        CHECK(ext4_ftruncate(&f, sizeof(expected)));
+        uint32_t seed = 321;
+        for (unsigned i = 0; i < 1200; i++) {
+            seed = 1664525u * seed + 1013904223u;
+            size_t len = 1 + seed % 32768;
+            seed = 1664525u * seed + 1013904223u;
+            size_t pos = seed % (sizeof(expected) - len);
+            if (i == 0) { pos = 65536; len = 8192; }
+            if (i == 1) { pos = 0; len = 69632; }
+            memset(expected + pos, (i % 255) + 1, len);
+            CHECK(ext4_fseek(&f, pos, SEEK_SET));
+            CHECK(ext4_fwrite(&f, expected + pos, len, &n));
+            CHECK(n != len);
+        }
+    }
+    CHECK(ext4_fclose(&f));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -98,6 +129,7 @@ int main(int argc, char **argv)
            64 / (now() - start), writes, seeks, long_jumps, barriers, dev->bdif->bread_ctr);
     if (getenv("CHECK_STREAM"))
         CHECK(writes >= 1024 || long_jumps >= 100 || barriers > 8);
+    CHECK(sparse_writes(0));
     CHECK(ext4_umount("/test/"));
     CHECK(ext4_mount("stream", "/test/", true));
     start = now();
@@ -111,6 +143,7 @@ int main(int argc, char **argv)
         CHECK(ext4_fclose(&f));
     }
     printf("verified read %.1f MiB/s\n", 64 / (now() - start));
+    CHECK(sparse_writes(1));
     CHECK(ext4_umount("/test/"));
     return 0;
 }
