@@ -46,6 +46,7 @@ struct Ext4FileContext {
     std::wstring path;
     bool is_directory = false;
     bool closed = false;
+    bool wrote = false;
     PVOID dir_buffer = nullptr;
 };
 
@@ -147,6 +148,9 @@ private:
     FSP_FILE_SYSTEM_INTERFACE iface_ = {};
     struct ext4_blockdev* bdev_ = nullptr;
     bool read_only_ = true;
+    PTP_TIMER journal_timer_ = nullptr;
+    bool drain_pending_ = false;
+    static void CALLBACK DrainJournal(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER);
     std::unordered_set<Ext4FileContext*> valid_contexts_;
 
     std::string device_name_;

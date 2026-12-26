@@ -334,6 +334,15 @@ NTSTATUS Ext4FileSystem::Mount(struct ext4_blockdev* bdev, const wchar_t* mount_
     return STATUS_SUCCESS;
 }
 
+void CALLBACK Ext4FileSystem::DrainJournal(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER)
+{
+    auto* self = static_cast<Ext4FileSystem*>(context);
+    std::lock_guard<std::mutex> lock(global_ext4_mutex());
+    self->drain_pending_ = false;
+    if (ext4_block_drain_journal(self->bdev_) != EOK)
+        dbg("Deferred journal write failed");
+}
+
 bool Ext4FileSystem::Unmount()
 {
     // Stop WinFsp dispatcher BEFORE acquiring global_ext4_mutex() so any
@@ -342,6 +351,15 @@ bool Ext4FileSystem::Unmount()
         FspFileSystemStopDispatcher(fs_);
         FspFileSystemDelete(fs_);
         fs_ = nullptr;
+    }
+
+    // No dispatcher can rearm the timer now. Join before taking its lock.
+    if (journal_timer_) {
+        SetThreadpoolTimer(journal_timer_, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(journal_timer_, TRUE);
+        CloseThreadpoolTimer(journal_timer_);
+        journal_timer_ = nullptr;
+        drain_pending_ = false;
     }
 
     std::lock_guard<std::mutex> lock(Ext4FileSystem::global_ext4_mutex());
@@ -727,6 +745,9 @@ VOID NTAPI Ext4FileSystem::OnClose(FSP_FILE_SYSTEM* FileSystem, PVOID FileContex
         return;
     }
 
+    if (ctx->wrote && ext4_block_drain_journal(self->bdev_) != EOK)
+        dbg("Deferred journal write failed");
+
     FspFileSystemDeleteDirectoryBuffer(&ctx->dir_buffer);
     delete ctx;
 }
@@ -841,7 +862,10 @@ NTSTATUS NTAPI Ext4FileSystem::OnWrite(FSP_FILE_SYSTEM* FileSystem,
     }
 
     size_t bytes_written = 0;
-    rc = ext4_fwrite(&f, Buffer, write_length, &bytes_written);
+    const uint32_t ino = f.inode;
+    struct ext4_inode raw_inode;
+    rc = ext4_fwrite_timed(&f, Buffer, write_length, &bytes_written,
+                           current_unix_time(), &raw_inode);
     ext4_fclose(&f);
 
     if (rc != EOK || bytes_written != write_length) {
@@ -850,17 +874,29 @@ NTSTATUS NTAPI Ext4FileSystem::OnWrite(FSP_FILE_SYSTEM* FileSystem,
         return rc != EOK ? ErrnoToNtStatus(rc) : STATUS_DISK_FULL;
     }
 
-    *PBytesTransferred = static_cast<ULONG>(bytes_written);
-    uint32_t ino = 0;
-    struct ext4_inode raw_inode;
-    if (set_modified_timestamps(path.c_str(), &ino, &raw_inode) == EOK) {
-        struct ext4_sblock* sb = nullptr;
-        if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
-            const char* slash = strrchr(path.c_str(), '/');
-            const char* basename = slash ? (slash + 1) : path.c_str();
-            FillFileInfoFromInode(sb, ino, &raw_inode, basename, FileInfo);
-            return STATUS_SUCCESS;
+    // Bound the delay even for a writer that leaves the handle open.
+    // Do not slide the deadline on every write. Flush still drains inline.
+    if (!self->drain_pending_) {
+        if (!self->journal_timer_)
+            self->journal_timer_ = CreateThreadpoolTimer(DrainJournal, self, nullptr);
+        if (self->journal_timer_) {
+            LARGE_INTEGER due;
+            due.QuadPart = -10000000LL; // one second, relative
+            FILETIME deadline = {due.LowPart, static_cast<DWORD>(due.HighPart)};
+            self->drain_pending_ = true;
+            SetThreadpoolTimer(self->journal_timer_, &deadline, 0, 0);
+        } else if (ext4_block_drain_journal(self->bdev_) != EOK) {
+            return STATUS_IO_DEVICE_ERROR;
         }
+    }
+    ctx->wrote = true;
+    *PBytesTransferred = static_cast<ULONG>(bytes_written);
+    struct ext4_sblock* sb = nullptr;
+    if (ext4_get_sblock(self->mount_point_.c_str(), &sb) == EOK && sb) {
+        const char* slash = strrchr(path.c_str(), '/');
+        const char* basename = slash ? (slash + 1) : path.c_str();
+        FillFileInfoFromInode(sb, ino, &raw_inode, basename, FileInfo);
+        return STATUS_SUCCESS;
     }
 
     return self->FillFileInfo(path.c_str(), FileInfo);
@@ -1231,6 +1267,10 @@ VOID NTAPI Ext4FileSystem::OnCleanup(FSP_FILE_SYSTEM* FileSystem,
     auto* ctx = static_cast<Ext4FileContext*>(FileContext);
     if (self->valid_contexts_.find(ctx) == self->valid_contexts_.end())
         return;
+
+    if (ctx->wrote && ext4_block_drain_journal(self->bdev_) != EOK)
+        dbg("Deferred journal write failed");
+    ctx->wrote = false;
 
     if (Flags & FspCleanupDelete) {
         std::string path = self->ToExt4Path(FileName ? FileName : ctx->path.c_str());

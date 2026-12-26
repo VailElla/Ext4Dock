@@ -64,3 +64,11 @@ inline bool compute_aligned_io_range(uint64_t byte_offset,
         (out.head_offset == 0 && out.aligned_length == byte_length);
     return true;
 }
+
+// FILE_FLAG_NO_BUFFERING needs both an aligned range and an aligned buffer.
+inline bool can_use_direct_io(const AlignedIoRange& range, const void* buffer,
+                              uint32_t sector_size)
+{
+    return range.already_aligned && buffer && is_valid_sector_size(sector_size) &&
+           reinterpret_cast<uintptr_t>(buffer) % sector_size == 0;
+}

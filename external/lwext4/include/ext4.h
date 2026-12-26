@@ -370,6 +370,12 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt);
  * @return  Standard error code.*/
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt);
 
+/* Update mtime/ctime in the data transaction and return the resulting inode.
+ * With write-back enabled log submission may wait for drain, sync or unmount.
+ * A NULL out_inode selects plain ext4_fwrite semantics. */
+int ext4_fwrite_timed(ext4_file *file, const void *buf, size_t size,
+		      size_t *wcnt, uint32_t now, struct ext4_inode *out_inode);
+
 /**@brief   File seek operation.
  *
  * @param   file File handle.

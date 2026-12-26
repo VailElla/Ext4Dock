@@ -84,6 +84,7 @@ struct jbd_trans {
 	int data_cnt;
 	uint32_t data_csum;
 	int written_cnt;
+	bool stream;
 	int error;
 
 	struct jbd_journal *journal;
@@ -94,7 +95,19 @@ struct jbd_trans {
 	TAILQ_ENTRY(jbd_trans) trans_node;
 };
 
+/* At most 256 KiB on a 4 KiB filesystem. Each run is submitted
+ * separately so a commit never shares an I/O with its payload. */
+#define JBD_STREAM_BLOCKS 64
+struct jbd_stream {
+	uint8_t *data;
+	ext4_fsblk_t lba[JBD_STREAM_BLOCKS];
+	bool commit[JBD_STREAM_BLOCKS];
+	uint32_t count;
+	bool active;
+};
+
 struct jbd_journal {
+	struct jbd_stream stream;
 	uint32_t first;
 	uint32_t start;
 	uint32_t last;

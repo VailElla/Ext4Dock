@@ -93,6 +93,8 @@ static int ext4_bdif_bwrite(struct ext4_blockdev *bdev, const void *buf,
 
 int ext4_block_sync(struct ext4_blockdev *bdev)
 {
+	if (ext4_block_drain_journal(bdev) != EOK)
+		return bdev->write_error;
 	if (!bdev->write_error && bdev->bdif->flush)
 		bdev->write_error = bdev->bdif->flush(bdev);
 	if (bdev->write_error == EOK)
@@ -481,6 +483,7 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 
 int ext4_block_cache_flush(struct ext4_blockdev *bdev)
 {
+	ext4_block_drain_journal(bdev);
 	if (bdev->write_error)
 		return bdev->write_error;
 	while (!TAILQ_EMPTY(&bdev->bc->dirty_list)) {

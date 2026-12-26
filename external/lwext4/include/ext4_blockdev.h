@@ -167,6 +167,9 @@ struct ext4_blockdev {
 int ext4_block_init(struct ext4_blockdev *bdev);
 int ext4_block_sync(struct ext4_blockdev *bdev);
 
+/* Submit deferred journal I/O without issuing a durable barrier. */
+int ext4_block_drain_journal(struct ext4_blockdev *bdev);
+
 /**@brief   Binds a bcache to block device.
  * @param   bdev block device descriptor
  * @param   bc block cache descriptor
