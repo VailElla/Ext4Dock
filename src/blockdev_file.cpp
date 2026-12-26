@@ -32,6 +32,7 @@ static constexpr uint32_t BLOCK_SIZE = 512;
 struct file_blockdev_data {
     HANDLE handle;
     bool read_only;
+    bool direct;
     std::wstring wpath;
     uint8_t block_buf[BLOCK_SIZE];
     ext4_blockdev_iface iface;
@@ -57,12 +58,28 @@ static int file_open(struct ext4_blockdev* bdev)
     if (data->wpath.empty())
         return EINVAL;
 
-    data->handle = CreateFileW(
-        data->wpath.c_str(),
-        data->read_only ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (data->handle == INVALID_HANDLE_VALUE)
-        return EIO;
+    const DWORD access = data->read_only ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE;
+    auto open_image = [&](DWORD flags) {
+        return CreateFileW(data->wpath.c_str(), access, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, flags, nullptr);
+    };
+
+    // lwext4 can issue individual 512-byte sectors. Never round a write
+    // outwards on images hosted on 4Kn volumes or unknown storage.
+    data->handle = open_image(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+    FILE_STORAGE_INFO storage = {};
+    data->direct = data->handle != INVALID_HANDLE_VALUE &&
+        GetFileInformationByHandleEx(data->handle, FileStorageInfo, &storage, sizeof(storage)) &&
+        storage.LogicalBytesPerSector == BLOCK_SIZE &&
+        storage.PhysicalBytesPerSectorForPerformance <= 4096 &&
+        storage.PhysicalBytesPerSectorForAtomicity <= 4096;
+    if (!data->direct) {
+        if (data->handle != INVALID_HANDLE_VALUE)
+            CloseHandle(data->handle);
+        data->handle = open_image(FILE_ATTRIBUTE_NORMAL);
+        if (data->handle == INVALID_HANDLE_VALUE)
+            return EIO;
+    }
 
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(data->handle, &size) || size.QuadPart <= 0) {
@@ -78,6 +95,92 @@ static int file_open(struct ext4_blockdev* bdev)
     return EOK;
 }
 
+// Pipeline only disjoint pieces of ONE block request. The device API stays
+// synchronous: even on failure no buffer, commit, flush or close can overtake
+// an outstanding operation. No background thread accesses filesystem state.
+static int transfer_direct(HANDLE handle, uint64_t offset, uint64_t bytes,
+                           void* output, const void* input)
+{
+    constexpr unsigned depth = 8;
+    constexpr DWORD chunk = 1024 * 1024;
+    constexpr size_t alignment = 4096;
+    struct Slot {
+        OVERLAPPED op;
+        DWORD pending;
+        void* aligned;
+        void* destination;
+    } slots[depth] = {};
+
+    int rc = EOK;
+    auto finish = [&](Slot& slot) {
+        if (!slot.pending)
+            return;
+        DWORD done = 0;
+        if (!GetOverlappedResult(handle, &slot.op, &done, TRUE) || done != slot.pending)
+            rc = EIO;
+        else if (slot.destination)
+            std::memcpy(slot.destination, slot.aligned, done);
+        slot.pending = 0;
+    };
+
+    auto* dst = static_cast<uint8_t*>(output);
+    auto* src = static_cast<const uint8_t*>(input);
+    for (unsigned index = 0; bytes; ++index) {
+        auto& slot = slots[index % depth];
+        finish(slot);
+        if (rc != EOK)
+            break;
+
+        HANDLE event = slot.op.hEvent;
+        slot.op = {};
+        slot.op.hEvent = event ? event : CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!slot.op.hEvent) {
+            rc = ENOMEM;
+            break;
+        }
+        slot.op.Offset = static_cast<DWORD>(offset);
+        slot.op.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        DWORD length = bytes > chunk ? chunk : static_cast<DWORD>(bytes);
+        const void* buffer = src ? src : dst;
+        slot.destination = nullptr;
+        if (reinterpret_cast<uintptr_t>(buffer) % alignment) {
+            // The last chunk is the only one that can be shorter.
+            if (!slot.aligned)
+                slot.aligned = _aligned_malloc(length, alignment);
+            if (!slot.aligned) {
+                rc = ENOMEM;
+                break;
+            }
+            if (src)
+                std::memcpy(slot.aligned, src, length);
+            else
+                slot.destination = dst;
+            buffer = slot.aligned;
+        }
+        BOOL ok = src ? WriteFile(handle, buffer, length, nullptr, &slot.op)
+                      : ReadFile(handle, slot.destination ? slot.aligned : dst,
+                                 length, nullptr, &slot.op);
+        if (!ok && GetLastError() != ERROR_IO_PENDING) {
+            rc = EIO;
+            break;
+        }
+        slot.pending = length;
+        if (src)
+            src += length;
+        else
+            dst += length;
+        offset += length;
+        bytes -= length;
+    }
+    for (auto& slot : slots) {
+        finish(slot);
+        if (slot.op.hEvent)
+            CloseHandle(slot.op.hEvent);
+        _aligned_free(slot.aligned);
+    }
+    return rc;
+}
+
 static int file_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
                       uint32_t blk_cnt)
 {
@@ -90,6 +193,9 @@ static int file_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
     uint64_t total_bytes = static_cast<uint64_t>(blk_cnt) * BLOCK_SIZE;
     LARGE_INTEGER offset;
     offset.QuadPart = static_cast<LONGLONG>(blk_id * BLOCK_SIZE);
+
+    if (data->direct)
+        return transfer_direct(data->handle, offset.QuadPart, total_bytes, buf, nullptr);
 
     if (!SetFilePointerEx(data->handle, offset, nullptr, FILE_BEGIN))
         return EIO;
@@ -123,6 +229,9 @@ static int file_bwrite(struct ext4_blockdev* bdev, const void* buf,
     uint64_t total_bytes = static_cast<uint64_t>(blk_cnt) * BLOCK_SIZE;
     LARGE_INTEGER offset;
     offset.QuadPart = static_cast<LONGLONG>(blk_id * BLOCK_SIZE);
+
+    if (data->direct)
+        return transfer_direct(data->handle, offset.QuadPart, total_bytes, nullptr, buf);
 
     if (!SetFilePointerEx(data->handle, offset, nullptr, FILE_BEGIN))
         return EIO;
