@@ -18,6 +18,7 @@
 #include "blockdev_file.hpp"
 
 #include <windows.h>
+#include <winioctl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +52,36 @@ static std::wstring utf8_to_wide(const char* path)
     return w;
 }
 
+// On slower backing stores a cold remount can be much slower than a
+// cached read. Limit direct queueing to local NVMe volumes. Resolve the
+// actual host volume from the opened file (including junctions).
+static bool on_nvme(HANDLE image)
+{
+    wchar_t volume[MAX_PATH];
+    DWORD length = GetFinalPathNameByHandleW(image, volume, MAX_PATH,
+                                             VOLUME_NAME_GUID | FILE_NAME_OPENED);
+    if (!length || length >= MAX_PATH || wcsncmp(volume, L"\\\\?\\Volume{", 11))
+        return false;
+    wchar_t* end = wcschr(volume, L'}');
+    if (!end || end[1] != L'\\')
+        return false;
+    end[1] = L'\0';
+    HANDLE host = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (host == INVALID_HANDLE_VALUE)
+        return false;
+
+    STORAGE_PROPERTY_QUERY query = {};
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+    STORAGE_DEVICE_DESCRIPTOR device = {};
+    DWORD returned = 0;
+    BOOL ok = DeviceIoControl(host, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                              &device, sizeof(device), &returned, nullptr);
+    CloseHandle(host);
+    return ok && returned >= sizeof(device) && device.BusType == BusTypeNvme;
+}
+
 static int file_open(struct ext4_blockdev* bdev)
 {
     auto* data = static_cast<file_blockdev_data*>(bdev->bdif->p_user);
@@ -72,7 +103,8 @@ static int file_open(struct ext4_blockdev* bdev)
         GetFileInformationByHandleEx(data->handle, FileStorageInfo, &storage, sizeof(storage)) &&
         storage.LogicalBytesPerSector == BLOCK_SIZE &&
         storage.PhysicalBytesPerSectorForPerformance <= 4096 &&
-        storage.PhysicalBytesPerSectorForAtomicity <= 4096;
+        storage.PhysicalBytesPerSectorForAtomicity <= 4096 &&
+        on_nvme(data->handle);
     if (!data->direct) {
         if (data->handle != INVALID_HANDLE_VALUE)
             CloseHandle(data->handle);
