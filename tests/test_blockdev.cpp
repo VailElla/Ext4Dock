@@ -32,6 +32,8 @@ extern "C" {
 
 #include <cstdio>
 #include <ctime>
+#include <cstring>
+#include <vector>
 #include <string>
 
 // ============================================================
@@ -43,13 +45,13 @@ struct TestImage {
     std::string path;
     bool ok = false;
 
-    TestImage()
+    TestImage(const char* suffix = "")
     {
         char tmp[MAX_PATH] = {};
         if (!GetTempPathA(MAX_PATH, tmp))
             return;
         path = std::string(tmp) + "ext4dock_test_" +
-               std::to_string(GetCurrentProcessId()) + ".img";
+               std::to_string(GetCurrentProcessId()) + suffix + ".img";
         for (auto& c : path)
             if (c == '\\') c = '/';
 
@@ -110,6 +112,34 @@ const char* test_image_path()
 // ============================================================
 //  File Block Device: Create / Destroy
 // ============================================================
+
+TEST_CASE("Image transfers drain on short read and reuse slots safely", "[blockdev][file]")
+{
+    // Keep this raw I/O test separate from the shared formatted fixture.
+    TestImage tmp("_raw");
+    REQUIRE(tmp.ok);
+    auto* dev = create_file_blockdev(tmp.path.c_str());
+    REQUIRE(dev);
+    auto* io = dev->bdif;
+    REQUIRE(io->open(dev) == EOK);
+    const uint32_t blocks = 7 * 2048 + 3;
+    const size_t bytes = blocks * 512;
+    std::vector<uint8_t> src(bytes + 1), dst(8 * 1024 * 1024 + 513);
+    for (size_t i = 1; i <= bytes; ++i)
+        src[i] = static_cast<uint8_t>(i + i / 4096 + i / 1048576);
+    REQUIRE(io->bwrite(dev, src.data() + 1, 1, blocks) == EOK);
+    REQUIRE(io->flush(dev) == EOK);
+
+    // Simulate a backing file shorter than the reported device. All
+    // outstanding reads must finish before the same buffer can be reused.
+    ++io->ph_bcnt;
+    CHECK(io->bread(dev, dst.data() + 1, 0, 8 * 2048 + 1) == EIO);
+    --io->ph_bcnt;
+    REQUIRE(io->bread(dev, dst.data() + 1, 1, blocks) == EOK);
+    CHECK(std::memcmp(src.data() + 1, dst.data() + 1, bytes) == 0);
+    CHECK(io->close(dev) == EOK);
+    destroy_file_blockdev(dev);
+}
 
 TEST_CASE("create_file_blockdev returns valid pointer for existing file", "[blockdev][file]")
 {
