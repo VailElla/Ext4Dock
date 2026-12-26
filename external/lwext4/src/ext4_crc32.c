@@ -43,6 +43,14 @@
 #include <ext4_debug.h>
 
 #include "ext4_crc32.h"
+#include <string.h>
+
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#include <nmmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+#include <arm_acle.h>
+#endif
 
 static const uint32_t crc32_tab[] = {
 	0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f,
@@ -179,6 +187,42 @@ uint32_t ext4_crc32(uint32_t crc, const void *buf, uint32_t size)
 
 uint32_t ext4_crc32c(uint32_t crc, const void *buf, uint32_t size)
 {
+	/* Block bitmap verification and update each hash an entire bitmap.
+	 * Use the Castagnoli instruction with the caller's unmodified seed.
+	 * memcpy permits unaligned buffers without aliasing violations. */
+#if defined(_MSC_VER) && defined(_M_X64)
+	if (size >= 256) {
+		static volatile long available;
+		long state = _InterlockedCompareExchange(&available, 0, 0);
+		if (!state) {
+			int regs[4];
+			__cpuid(regs, 1);
+			state = (regs[2] & (1 << 20)) ? 1 : -1;
+			_InterlockedExchange(&available, state);
+		}
+		if (state > 0) {
+			const uint8_t *p = buf;
+			while (size >= 8) {
+				uint64_t word;
+				memcpy(&word, p, sizeof(word));
+				crc = (uint32_t)_mm_crc32_u64(crc, word);
+				p += 8;
+				size -= 8;
+			}
+			buf = p;
+		}
+	}
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+	const uint8_t *p = buf;
+	while (size >= 8) {
+		uint64_t word;
+		memcpy(&word, p, sizeof(word));
+		crc = __crc32cd(crc, word);
+		p += 8;
+		size -= 8;
+	}
+	buf = p;
+#endif
 	return crc32(crc, buf, size, crc32c_tab);
 }
 

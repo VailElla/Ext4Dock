@@ -166,6 +166,12 @@ static int part_bread(struct ext4_blockdev* bdev, void* buf, uint64_t blk_id,
         return EIO;
     }
 
+    if (can_use_direct_io(range, buf, sector_size)) {
+        DWORD got = 0;
+        return ReadFile(data->handle, buf, byte_length, &got, nullptr) &&
+               got == byte_length ? EOK : EIO;
+    }
+
     void* aligned_buf = _aligned_malloc(range.aligned_length, sector_size);
     if (!aligned_buf)
         return ENOMEM;
@@ -219,6 +225,15 @@ static int part_bwrite(struct ext4_blockdev* bdev, const void* buf,
         dbg("part_bwrite: invalid aligned range blk=%llu cnt=%u sector=%u",
             blk_id, blk_cnt, sector_size);
         return EINVAL;
+    }
+
+    if (can_use_direct_io(range, buf, sector_size)) {
+        LARGE_INTEGER position;
+        position.QuadPart = static_cast<LONGLONG>(byte_offset);
+        DWORD written = 0;
+        return SetFilePointerEx(data->handle, position, nullptr, FILE_BEGIN) &&
+               WriteFile(data->handle, buf, byte_length, &written, nullptr) &&
+               written == byte_length ? EOK : EIO;
     }
 
     void* aligned_buf = _aligned_malloc(range.aligned_length, sector_size);

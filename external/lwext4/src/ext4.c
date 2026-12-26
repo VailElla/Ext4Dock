@@ -47,6 +47,7 @@
 #include <ext4_fs.h>
 #include <ext4_dir.h>
 #include <ext4_inode.h>
+#include <ext4_extent.h>
 #include <ext4_super.h>
 #include <ext4_block_group.h>
 #include <ext4_dir_idx.h>
@@ -660,8 +661,22 @@ static int __ext4_trans_stop(struct ext4_mountpoint *mp)
 	if (mp->fs.jbd_journal && mp->fs.curr_trans) {
 		struct jbd_journal *journal = mp->fs.jbd_journal;
 		struct jbd_trans *trans = mp->fs.curr_trans;
+		bool stream = trans->stream;
 		r = jbd_journal_commit_trans(journal, trans);
 		mp->fs.curr_trans = NULL;
+		/* Checkpoint between writes while the latest metadata is
+		 * unpinned. Waiting for wrap inside the next allocation can
+		 * force one log read and home write per historical version. */
+		if (r == EOK && stream && !TAILQ_EMPTY(&journal->cp_queue)) {
+			uint32_t span = jbd_get32(&journal->jbd_fs->sb, maxlen) - journal->first;
+			uint32_t free_blocks = journal->start - journal->last;
+			if (journal->last >= journal->start)
+				free_blocks += span;
+			if (free_blocks <= JBD_STREAM_BLOCKS) {
+				jbd_journal_purge_cp_trans(journal, true, false);
+				r = mp->fs.bdev->write_error;
+			}
+		}
 		if (r != EOK)
 			mp->fs.bdev->write_error = r;
 		else
@@ -1949,8 +1964,21 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
 	fblock_start = 0;
 	fblock_count = 0;
 	while (size >= block_size) {
-		r = ext4_fs_get_inode_dblk_idx(&ref, iblock_idx,
-					       &fblock, true);
+		/* The extent lookup already validates and returns a contiguous
+		 * run. Holes (including unwritten extents) still advance one block. */
+		uint32_t run = 1;
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+		if (ext4_sb_feature_incom(sb, EXT4_FINCOM_EXTENTS) &&
+		    ext4_inode_has_flag(ref.inode, EXT4_INODE_FLAG_EXTENTS)) {
+			uint64_t remaining = size / block_size;
+			uint32_t limit = remaining > UINT32_MAX ? UINT32_MAX : (uint32_t)remaining;
+			fblock = 0;
+			r = ext4_extent_get_blocks(&ref, (ext4_lblk_t)iblock_idx,
+						   limit, &fblock, false, &run);
+		} else
+#endif
+			r = ext4_fs_get_inode_dblk_idx(&ref, iblock_idx,
+						       &fblock, true);
 		if (r != EOK)
 			goto Finish;
 
@@ -1968,8 +1996,8 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
 
 		/* Coalesce adjacent physical blocks into one device read. */
 		fblock_start = fblock;
-		fblock_count = 1;
-		iblock_idx++;
+		fblock_count = run;
+		iblock_idx += run;
 		while (iblock_idx < iblock_last &&
 		       (uint64_t)(fblock_count + 1) * block_size <= size) {
 			r = ext4_fs_get_inode_dblk_idx(&ref, iblock_idx,
@@ -2025,6 +2053,12 @@ Finish:
 
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 {
+	return ext4_fwrite_timed(file, buf, size, wcnt, 0, NULL);
+}
+
+int ext4_fwrite_timed(ext4_file *file, const void *buf, size_t size,
+		      size_t *wcnt, uint32_t now, struct ext4_inode *out_inode)
+{
 	uint32_t unalg;
 	uint64_t iblk_idx;
 	uint64_t iblock_last;
@@ -2052,7 +2086,11 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 		return EOK;
 
 	EXT4_MP_LOCK(file->mp);
-	ext4_trans_start(file->mp);
+	r = ext4_trans_start(file->mp);
+	if (r != EOK) {
+		EXT4_MP_UNLOCK(file->mp);
+		return r;
+	}
 
 	struct ext4_fs *const fs = &file->mp->fs;
 	struct ext4_sblock *const sb = &file->mp->fs.sb;
@@ -2276,6 +2314,16 @@ Finish:
 		int wb_r = ext4_block_cache_write_back(file->mp->fs.bdev, 0);
 		if (r == EOK && wb_r != EOK)
 			r = wb_r;
+	}
+	if (r == EOK && out_inode) {
+		size_t len = ext4_get16(sb, inode_size);
+		ext4_inode_set_modif_time(ref.inode, now);
+		ext4_inode_set_change_inode_time(ref.inode, now);
+		ref.dirty = true;
+		memset(out_inode, 0, sizeof(*out_inode));
+		memcpy(out_inode, ref.inode, len < sizeof(*out_inode) ? len : sizeof(*out_inode));
+		if (fs->curr_trans && fs->bdev->cache_write_back)
+			fs->curr_trans->stream = true;
 	}
 	int put_r = ext4_fs_put_inode_ref(&ref);
 	if (r == EOK && put_r != EOK)

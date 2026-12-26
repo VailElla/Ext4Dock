@@ -560,7 +560,23 @@ static int jbd_block_get(struct jbd_fs *jbd_fs,
 	if (rc != EOK)
 		return rc;
 
-	rc = ext4_block_get(bdev, block, fblock);
+	/* Abort can need the previous transaction before its log is on disk.
+	 * Keep snapshots available even if a drain failed. */
+	struct jbd_journal *journal = bdev->journal;
+	struct jbd_stream *stream = journal ? &journal->stream : NULL;
+	uint32_t i = stream ? stream->count : 0;
+	while (i && stream->lba[i - 1] != fblock)
+		i--;
+	if (i) {
+		rc = ext4_block_get_noread(bdev, block, fblock);
+		if (rc == EOK) {
+			memcpy(block->data, stream->data + (i - 1) * journal->block_size,
+			       journal->block_size);
+			ext4_bcache_set_flag(block->buf, BC_UPTODATE);
+		}
+	} else {
+		rc = ext4_block_get(bdev, block, fblock);
+	}
 
 	/* If succeeded, mark buffer as BC_FLUSH to indicate
 	 * that data should be written to disk immediately.*/
@@ -601,15 +617,52 @@ static int jbd_block_get_noread(struct jbd_fs *jbd_fs,
 	return rc;
 }
 
-/**@brief   jbd block set procedure (through cache).
- * @param   jbd_fs jbd filesystem
- * @param   block block descriptor
- * @return  standard error code*/
-static int jbd_block_set(struct jbd_fs *jbd_fs,
-		  struct ext4_block *block)
+enum jbd_io_kind { JBD_PAYLOAD_IO, JBD_DESCRIPTOR_IO, JBD_COMMIT_IO };
+
+static int jbd_submit(struct jbd_fs *jbd_fs, struct ext4_block *block,
+		      enum jbd_io_kind kind)
 {
 	struct ext4_blockdev *bdev = jbd_fs->bdev;
-	return ext4_block_set(bdev, block);
+	struct jbd_journal *journal = bdev->journal;
+	if (journal && journal->stream.active &&
+	    ext4_bcache_test_flag(block->buf, BC_DIRTY)) {
+		struct jbd_stream *s = &journal->stream;
+		if (s->count == JBD_STREAM_BLOCKS)
+			ext4_block_drain_journal(bdev);
+		if (!bdev->write_error) {
+			uint32_t pos = s->count;
+			uint32_t bs = journal->block_size;
+			/* A descriptor is finalized after its payload. Put it
+			 * ahead of that contiguous run, never across a commit
+			 * or a physical discontinuity. */
+			if (kind == JBD_DESCRIPTOR_IO && pos) {
+				uint32_t first = pos - 1;
+				while (first && !s->commit[first - 1] &&
+				       s->lba[first - 1] + 1 == s->lba[first])
+					first--;
+				if (!s->commit[first] && s->lba[first] == block->lb_id + 1) {
+					memmove(s->data + (first + 1) * bs, s->data + first * bs,
+						(pos - first) * bs);
+					memmove(s->lba + first + 1, s->lba + first,
+						(pos - first) * sizeof(*s->lba));
+					s->commit[pos] = false;
+					pos = first;
+				}
+			}
+			memcpy(s->data + pos * bs, block->data, bs);
+			s->lba[pos] = block->lb_id;
+			s->commit[pos] = kind == JBD_COMMIT_IO;
+			s->count++;
+		}
+		ext4_bcache_clear_dirty(block->buf);
+	}
+	int rc = ext4_block_set(bdev, block);
+	return rc != EOK ? rc : bdev->write_error;
+}
+
+static int jbd_block_set(struct jbd_fs *jbd_fs, struct ext4_block *block)
+{
+	return jbd_submit(jbd_fs, block, JBD_PAYLOAD_IO);
 }
 
 /**@brief  helper functions to calculate
@@ -1476,6 +1529,9 @@ int jbd_journal_stop(struct jbd_journal *journal)
 	/* Make sure that journalled content have reached
 	 * the disk.*/
 	jbd_journal_purge_cp_trans(journal, true, false);
+	ext4_block_drain_journal(jbd_fs->bdev);
+	ext4_free(journal->stream.data);
+	memset(&journal->stream, 0, sizeof(journal->stream));
 
 	/* There should be no block record in this journal
 	 * session. */
@@ -1846,6 +1902,30 @@ void jbd_journal_free_trans(struct jbd_journal *journal,
 	ext4_free(trans);
 }
 
+int ext4_block_drain_journal(struct ext4_blockdev *bdev)
+{
+	struct jbd_journal *journal = bdev->journal;
+	if (!journal || bdev->write_error)
+		return bdev->write_error;
+
+	struct jbd_stream *s = &journal->stream;
+	for (uint32_t i = 0; i < s->count;) {
+		uint32_t n = 1;
+		while (i + n < s->count && !s->commit[i] && !s->commit[i + n] &&
+		       s->lba[i + n] == s->lba[i] + n)
+			n++;
+		int rc = ext4_blocks_set_direct(bdev, s->data + i * journal->block_size,
+						s->lba[i], n);
+		if (rc != EOK) {
+			bdev->write_error = rc;
+			return rc;
+		}
+		i += n;
+	}
+	s->count = 0;
+	return EOK;
+}
+
 /**@brief  Write commit block for a transaction
  * @param  trans transaction
  * @return standard error code*/
@@ -1878,7 +1958,7 @@ static int jbd_trans_write_commit_block(struct jbd_trans *trans)
 	jbd_commit_csum_set(journal->jbd_fs, header);
 	ext4_bcache_set_dirty(block.buf);
 	ext4_bcache_set_flag(block.buf, BC_TMP);
-	rc = jbd_block_set(journal->jbd_fs, &block);
+	rc = jbd_submit(journal->jbd_fs, &block, JBD_COMMIT_IO);
 	return rc;
 }
 
@@ -2042,7 +2122,7 @@ again:
 			}
 			jbd_meta_csum_set(journal->jbd_fs, bhdr);
 			desc_iblock = 0;
-			rc = jbd_block_set(journal->jbd_fs, &desc_block);
+			rc = jbd_submit(journal->jbd_fs, &desc_block, JBD_DESCRIPTOR_IO);
 			if (rc != EOK)
 				break;
 
@@ -2085,7 +2165,7 @@ again:
 		jbd_meta_csum_set(journal->jbd_fs,
 				(struct jbd_bhdr *)bhdr);
 		trans->data_csum = checksum;
-		rc = jbd_block_set(journal->jbd_fs, &desc_block);
+		rc = jbd_submit(journal->jbd_fs, &desc_block, JBD_DESCRIPTOR_IO);
 	}
 
 	return rc;
@@ -2400,8 +2480,18 @@ jbd_journal_new_trans(struct jbd_journal *journal)
 int jbd_journal_commit_trans(struct jbd_journal *journal,
 			     struct jbd_trans *trans)
 {
-	int r = EOK;
-	r = __jbd_journal_commit_trans(journal, trans);
+	struct jbd_stream *s = &journal->stream;
+	struct ext4_blockdev *bdev = journal->jbd_fs->bdev;
+	if (trans->stream && !s->data)
+		s->data = ext4_malloc((size_t)journal->block_size * JBD_STREAM_BLOCKS);
+	s->active = trans->stream && s->data;
+	/* Leave space for a descriptor and a separate commit. Prefer
+	 * draining between transactions over splitting a sequential run. */
+	if (!s->active || (s->count && (uint32_t)trans->data_cnt + 2 >
+				      JBD_STREAM_BLOCKS - s->count))
+		ext4_block_drain_journal(bdev);
+	int r = __jbd_journal_commit_trans(journal, trans);
+	s->active = false;
 	return r;
 }
 

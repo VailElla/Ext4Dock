@@ -8,6 +8,7 @@ on:
 
 jobs:
   build:
+    needs: stream
     runs-on: windows-latest
 
     steps:
@@ -31,3 +32,86 @@ jobs:
       - name: Run unit tests
         working-directory: build/tests
         run: ctest --output-on-failure
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: blank
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+      - name: Build baseline
+        if: github.event_name == 'pull_request'
+        run: |
+          cmake -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -B prior -S before
+          cmake --build prior --target ext4dock
+      - name: Mounted WinFsp image comparison
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = [byte[]]::new(64MB)
+          [Random]::new(321).NextBytes($data)
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
+          $versions = if (Test-Path prior/ext4dock.exe) { @('prior','build') } else { @('build') }
+          foreach ($dir in $versions) {
+            $exe = (Resolve-Path "./$dir/ext4dock.exe").Path
+            foreach ($i in 1..5) {
+              if (Test-Path Z:\) { throw 'occupied' }
+              $image = "$pwd\$dir-$i.img"
+              Copy-Item blank.img $image
+              & $exe mount $image Z: --rw
+              if ($LASTEXITCODE) { throw 'mount' }
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              $f = [IO.File]::Open('Z:\bench.bin','CreateNew','Write')
+              try {
+                $f.Write($data,0,$data.Length)
+                $f.Flush($true)
+              } finally { $f.Dispose() }
+              $sw.Stop()
+              Write-Host "$dir write MiB/s" (64/$sw.Elapsed.TotalSeconds)
+              & $exe unmount Z:
+              if ($LASTEXITCODE) { throw 'unmount' }
+              & $exe mount $image Z: --ro
+              if ($LASTEXITCODE) { throw 'remount' }
+              $sw.Restart()
+              $got = [IO.File]::ReadAllBytes('Z:\bench.bin')
+              $sw.Stop()
+              if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($got)) -ne $hash) { throw 'hash mismatch' }
+              Write-Host "$dir read MiB/s" (64/$sw.Elapsed.TotalSeconds) "SHA256" $hash
+              & $exe unmount Z:
+              if ($LASTEXITCODE) { throw 'unmount' }
+            }
+            & $exe quit
+            Start-Sleep -Seconds 3
+          }
+
+  stream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise journal batching on disposable images
+        run: |
+          L=external/lwext4
+          cmake -S "$L" -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DLIB_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          cc -O2 -I"$L/include" -Ibuild/include -I"$L/blockdev/linux" \
+            tests/stream_image.c "$L/blockdev/linux/file_dev.c" build/src/liblwext4.a -o stream
+          mke2fs -q -t ext4 -F -b 4096 blank.img 256M
+          cp blank.img test.img
+          CHECK_STREAM=1 ./stream test.img
+          e2fsck -fn test.img
+          cp blank.img failed.img
+          FAIL_DRAIN=1 ./stream failed.img
+          dumpe2fs -h failed.img | grep needs_recovery
+          for bs in 1024 2048 4096; do
+            mke2fs -q -t ext4 -F -b "$bs" -J size=4 wrap.img 256M
+            ./stream wrap.img
+            e2fsck -fn wrap.img
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blank
+          path: blank.img
+          retention-days: 1

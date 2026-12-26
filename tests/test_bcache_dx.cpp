@@ -67,11 +67,17 @@ TEST_CASE("4Kn sector alignment handles superblock and full-block I/O", "[sector
     CHECK(r.head_offset == 0);
     CHECK(r.already_aligned);
 
+    alignas(4096) static uint8_t buffer[8192];
+    CHECK(can_use_direct_io(r, buffer, 4096));
+    CHECK_FALSE(can_use_direct_io(r, buffer + 512, 4096));
+    CHECK_FALSE(can_use_direct_io(r, nullptr, 4096));
+
     // Cross-sector unaligned read on 4Kn disk
     REQUIRE(compute_aligned_io_range(3584, 1024, 4096, kDiskSize, r));
     CHECK(r.aligned_offset == 0);
     CHECK(r.aligned_length == 8192);
     CHECK(r.head_offset == 3584);
+    CHECK_FALSE(can_use_direct_io(r, buffer, 4096));
     CHECK_FALSE(r.already_aligned);
 
     // Out-of-bounds and invalid sector sizes fail safely
